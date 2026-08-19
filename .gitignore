@@ -1,0 +1,16 @@
+# Binaries
+/inference_router
+/bin/
+*.exe
+*.test
+*.out
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+config.yaml
+
+# Runtime
+data/
+*.log
