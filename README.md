@@ -165,41 +165,45 @@ Structured logging (JSON or plain) with request ids and per-request latency.
 
 ## Performance
 
-Measured on this machine (`go1.26.5 linux/amd64`, 4 vCPU) with
-`make bench` (each benchmark 1s, no `-race` — race detection would skew
-numbers). Run `make bench` on your own hardware for comparable figures.
+Measured on this machine (`go1.26.5 linux/amd64`, Intel Core i3-5005U
+@ 2.00 GHz, 2 cores / 4 threads) with `make bench` (`-benchtime=2s
+-count=2`, no `-race` — race detection would skew numbers). Values below are
+the mean of two runs; run `make bench` on your own hardware for comparable
+figures.
 
 | Benchmark | ops | ns/op | allocs/op |
 |---|---:|---:|---:|
-| Server chat completion, full stack, 8 concurrent clients (`httptest` + mock upstream) | 8,217 | 142,347 | 212 |
-| Router `Execute` end-to-end vs mock upstream, breaker **on** | 5,565 | 209,928 | 92 |
-| Router `Execute` end-to-end vs mock upstream, breaker **off** | 7,021 | 171,504 | 92 |
-| `weightedShuffle` (3 backends) | 7,989,428 | 154.0 | 0 |
-| `Breaker.Allow` (closed circuit) | 203,475,144 | 5.8 | 0 |
-| `Breaker.Success` (ring record, window scan only on failures) | 3,669,256 | 345.0 | 0 |
-| `EWMA.Add` | 6,249,552 | 194.3 | 0 |
-| `Limiter.Allow` (same key, bucket warm) | 3,043,987 | 370.2 | 1 |
-| `Limiter.Allow` (unique key, eviction pressure) | 2,634,984 | 446.3 | 1 |
-| Cache `Set`+`Get` (hot key) | 2,296,916 | 520.0 | 1 |
-| Cache `Set` at capacity (eviction) | 2,325,571 | 569.5 | 2 |
-| `shapeBody` passthrough (no rewrite) | 100,000,000 | 11.1 | 0 |
-| `shapeBody` with model rewrite | 118,197 | 9,284 | 36 |
-| `hasStreamFlag` | 14,810,847 | 75.6 | 0 |
-| Metrics `Counter` increment | 12,742,074 | 95.3 | 0 |
-| Metrics `Histogram` record | 10,108,563 | 120.5 | 0 |
-| Metrics `Render` (50 series) | 25,179 | 48,568 | 165 |
+| Server chat completion, full stack, 4 concurrent clients (`httptest` + mock upstream) | 15,800 | 144,900 | 212 |
+| Router `Execute` end-to-end vs mock upstream, breaker **on** | 14,600 | 166,600 | 92 |
+| Router `Execute` end-to-end vs mock upstream, breaker **off** | 14,800 | 161,700 | 92 |
+| `weightedShuffle` (3 backends) | 16,500,000 | 145.0 | 0 |
+| `Breaker.Allow` (closed circuit) | 513,000,000 | 4.8 | 0 |
+| `Breaker.Success` (ring record, window scan only on failures) | 7,600,000 | 315.0 | 0 |
+| `EWMA.Add` | 12,900,000 | 183.0 | 0 |
+| `Limiter.Allow` (same key, bucket warm) | 7,000,000 | 339.0 | 1 |
+| `Limiter.Allow` (unique key, eviction pressure) | 5,900,000 | 419.0 | 1 |
+| Cache `Set`+`Get` (hot key) | 5,200,000 | 447.0 | 1 |
+| Cache `Set` at capacity (eviction) | 4,900,000 | 459.0 | 2 |
+| `shapeBody` passthrough (no rewrite) | 250,000,000 | 9.8 | 0 |
+| `shapeBody` with model rewrite | 270,000 | 7,830 | 36 |
+| `hasStreamFlag` | 39,400,000 | 65.0 | 0 |
+| Metrics `Counter` increment | 26,500,000 | 89.7 | 0 |
+| Metrics `Histogram` record | 20,900,000 | 111.0 | 0 |
+| Metrics `Render` (50 series) | 58,800 | 39,765 | 165 |
 
 Notes on the hot paths:
 
 - **Circuit breaker admission and latency tracking are allocation-free**
   (`0 B/op`). Trip evaluation is deferred to failure records — a success can
   never newly satisfy the trip conditions, so the window scan runs only on
-  failures, making the success path ~90x cheaper than naive per-sample scans.
+  failures; `Allow` is ~65x cheaper than a success record (4.8 vs 315 ns/op).
 - **The server benchmark is end-to-end**: HTTP client → middleware chain
-  (auth, rate limit, logging, metrics) → routing → mock upstream → response.
-  Serial throughput is ~7,000 req/s; the 8-client aggregate is ~56,000 req/s.
-  The remaining allocations are dominated by the HTTP transport and JSON
-  handling, not the router internals.
+  (auth, rate limit, logging, metrics) → routing → mock upstream → response,
+  run with `b.RunParallel` over `GOMAXPROCS` (4 concurrent clients here).
+  Measured aggregate throughput is ~6,900 req/s (1/144.9 µs) and per-client
+  ~1,700 req/s on this low-power 2-core laptop CPU. The remaining allocations
+  are dominated by the HTTP transport and JSON handling, not the router
+  internals.
 
 ---
 
