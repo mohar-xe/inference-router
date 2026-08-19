@@ -150,3 +150,36 @@ func TestEndpointURLJoin(t *testing.T) {
 		t.Fatalf("url = %q", u)
 	}
 }
+
+func BenchmarkShapeBodyPassthrough(b *testing.B) {
+	be := NewBackend(Options{BaseURL: "http://unused"})
+	body := []byte(`{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}`)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := be.shapeBody("chat/completions", body, false); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkShapeBodyRewrite(b *testing.B) {
+	be := NewBackend(Options{
+		BaseURL:  "http://unused",
+		ModelMap: []config.ModelMap{{From: "gpt-4", To: "gpt-4o"}},
+	})
+	body := []byte(`{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}`)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := be.shapeBody("chat/completions", body, false); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkHasStreamFlag(b *testing.B) {
+	body := []byte(`{"model":"gpt-4","stream":true,"messages":[]}`)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		hasStreamFlag(body)
+	}
+}

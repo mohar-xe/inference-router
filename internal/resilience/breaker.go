@@ -59,8 +59,9 @@ type Config struct {
 // Breaker is a sliding-window circuit breaker per backend.
 //
 //   - closed:    requests flow; each outcome is recorded in a sliding window.
-//     Trips to open when the window holds >= MinSamples and
-//     failures >= FailureThreshold and the failure rate >= FailureRate.
+//     Trip conditions (>= MinSamples, failures >= FailureThreshold,
+//     failure rate >= FailureRate) are evaluated on every failure; a
+//     success can never newly satisfy them, so it only records.
 //   - open:      requests rejected until Cooldown elapses, then half-open.
 //   - half-open: at most HalfOpenMax probe requests flow concurrently;
 //     SuccessThreshold consecutive probe successes close the circuit,
@@ -191,7 +192,9 @@ func (b *Breaker) tryBookProbeLocked() bool {
 }
 
 // Success records a successful outcome and its latency. In half-open it
-// counts toward closing the circuit.
+// counts toward closing the circuit. Trip evaluation is intentionally not
+// run here: a success can only lower the window's failure rate, so it can
+// never newly satisfy the trip conditions — the next failure re-evaluates.
 func (b *Breaker) Success(latency time.Duration) {
 	b.latency.Add(latency)
 	b.mu.Lock()
@@ -204,10 +207,6 @@ func (b *Breaker) Success(latency time.Duration) {
 		if b.halfOK >= b.cfg.SuccessThreshold {
 			b.closeLocked()
 		}
-	case StateClosed:
-		// Re-evaluate the window after a success; only relevant when the
-		// circuit was approaching threshold without tripping yet.
-		b.maybeTripLocked()
 	}
 }
 

@@ -78,3 +78,32 @@ func TestSortedOutput(t *testing.T) {
 		t.Fatalf("output not sorted: %s", out)
 	}
 }
+
+func BenchmarkMetricsCounter(b *testing.B) {
+	r := NewRegistry()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		r.Counter("router_requests_total", 1)
+	}
+}
+
+func BenchmarkMetricsHistogram(b *testing.B) {
+	r := NewRegistry()
+	buckets := DefaultLatencyBuckets()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		r.Histogram("router_latency_seconds", buckets, 0.123)
+	}
+}
+
+func BenchmarkMetricsRender(b *testing.B) {
+	r := NewRegistry()
+	for i := 0; i < 50; i++ {
+		r.Counter("router_metric_"+string(rune('a'+i%26)), 1)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r.Render()
+	}
+}

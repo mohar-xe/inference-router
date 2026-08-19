@@ -482,3 +482,71 @@ func TestNoModelFieldPassthrough(t *testing.T) {
 		t.Fatalf("Execute: %v", err)
 	}
 }
+
+func BenchmarkWeightedShuffle(b *testing.B) {
+	brs := []*backendRuntime{
+		{cfg: config.Backend{Name: "a", Weight: 1}},
+		{cfg: config.Backend{Name: "b", Weight: 2}},
+		{cfg: config.Backend{Name: "c", Weight: 3}},
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		weightedShuffle(brs)
+	}
+}
+
+func benchRouterConfig(srvURL string, breaker bool) *config.Config {
+	cfg := &config.Config{}
+	cfg.Server.Addr = ":0"
+	cfg.Server.MaxBodyBytes = 1 << 20
+	cfg.Retry.MaxAttempts = 1
+	cfg.Breaker.Enabled = breaker
+	cfg.Backends = []config.Backend{
+		{Name: "up", BaseURL: srvURL, Protocol: config.ProtocolOpenAI},
+	}
+	cfg.Routes = []config.Route{
+		{Name: "default", Models: nil, Strategy: config.StrategyLatency, Backends: []string{"up"}},
+	}
+	cfg.Logging.Level = "error"
+	return cfg
+}
+
+func BenchmarkRouterExecute(b *testing.B) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"cmpl-bench","choices":[]}`)
+	}))
+	defer srv.Close()
+	r, err := New(benchRouterConfig(srv.URL, true), metrics.NewRegistry())
+	if err != nil {
+		b.Fatal(err)
+	}
+	body := []byte(`{"model":"gpt-4","messages":[]}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := r.Execute(context.Background(), "gpt-4", "/chat/completions", body, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkRouterExecuteNoBreaker(b *testing.B) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"cmpl-bench","choices":[]}`)
+	}))
+	defer srv.Close()
+	r, err := New(benchRouterConfig(srv.URL, false), metrics.NewRegistry())
+	if err != nil {
+		b.Fatal(err)
+	}
+	body := []byte(`{"model":"gpt-4","messages":[]}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := r.Execute(context.Background(), "gpt-4", "/chat/completions", body, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

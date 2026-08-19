@@ -460,3 +460,49 @@ func TestServerModelsEndpoint(t *testing.T) {
 		t.Fatalf("expected 2 models, got %d", len(out.Data))
 	}
 }
+
+// BenchmarkServerChatCompletion measures the full request path: HTTP client
+// -> middleware -> router -> mock upstream -> response, with 8 concurrent
+// clients.
+func BenchmarkServerChatCompletion(b *testing.B) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"cmpl-bench","object":"chat.completion","choices":[]}`)
+	}))
+	defer up.Close()
+
+	cfg := &config.Config{}
+	cfg.Logging.Level = "error"
+	cfg.Server.Addr = ":0"
+	cfg.Server.MaxBodyBytes = 1 << 20
+	cfg.Retry.MaxAttempts = 1
+	cfg.Breaker.Enabled = false
+	cfg.Auth.Enabled = false
+	cfg.Backends = []config.Backend{
+		{Name: "up", BaseURL: up.URL, Protocol: config.ProtocolOpenAI},
+	}
+	cfg.Routes = []config.Route{
+		{Name: "default", Models: nil, Strategy: config.StrategyLatency, Backends: []string{"up"}},
+	}
+	s, err := New(cfg, discardLogger())
+	if err != nil {
+		b.Fatal(err)
+	}
+	ts := httptest.NewServer(s.Handler())
+	defer ts.Close()
+
+	body := chatBody("gpt-4")
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	})
+}

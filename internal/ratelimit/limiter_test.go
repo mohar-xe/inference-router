@@ -148,3 +148,19 @@ func TestRetryAfter(t *testing.T) {
 		t.Fatalf("expected RetryAfter > 0, got %v", r.RetryAfter)
 	}
 }
+
+func BenchmarkLimiterAllowSameKey(b *testing.B) {
+	l := New([]Rule{{Name: "global", RPS: 1000, Burst: 1 << 20}}, 100_000)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		l.Allow("global", "ip:1.2.3.4")
+	}
+}
+
+func BenchmarkLimiterAllowUniqueKey(b *testing.B) {
+	l := New([]Rule{{Name: "global", RPS: 1000, Burst: 1 << 20}}, 100_000)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		l.Allow("global", "ip:"+string(rune('a'+i%26))+string(rune('0'+i%10)))
+	}
+}

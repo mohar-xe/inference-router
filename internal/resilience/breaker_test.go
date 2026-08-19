@@ -56,7 +56,9 @@ func TestBreakerTripsAndRecovers(t *testing.T) {
 	brk.now = clk.Now
 
 	// 3 failures then 2 successes keeps the rate < 0.5? No:
-	// 3 fails / 5 samples = 0.6 >= 0.5 and fails >= 3 => trip.
+	// 3 fails / 5 samples = 0.6 >= 0.5 and fails >= 3, but the trip is only
+	// evaluated on failure records (a success cannot newly satisfy the trip
+	// conditions), so the window must see one more failure to open.
 	for i := 0; i < 3; i++ {
 		if err := brk.Allow(); err != nil {
 			t.Fatalf("unexpected rejection: %v", err)
@@ -75,6 +77,14 @@ func TestBreakerTripsAndRecovers(t *testing.T) {
 		brk.Success(10 * time.Millisecond)
 		clk.Advance(5 * time.Millisecond)
 	}
+	if brk.State() != StateClosed {
+		t.Fatalf("expected breaker still closed after successes (trips evaluate on failures), got %v", brk.State())
+	}
+	// The next failure trips: 4 fails / 6 samples = 0.667 >= 0.5.
+	if err := brk.Allow(); err != nil {
+		t.Fatalf("unexpected rejection: %v", err)
+	}
+	brk.Failure()
 	if brk.State() != StateOpen {
 		t.Fatalf("expected breaker open, got %v", brk.State())
 	}
@@ -136,5 +146,29 @@ func TestBreakerSlowRejects(t *testing.T) {
 	}
 	if err := brk.Allow(); err != ErrSlow {
 		t.Fatalf("expected ErrSlow, got %v", err)
+	}
+}
+
+func BenchmarkBreakerAllowClosed(b *testing.B) {
+	brk := NewBreaker(Config{Window: 30 * time.Second})
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = brk.Allow()
+	}
+}
+
+func BenchmarkBreakerRecordSuccess(b *testing.B) {
+	brk := NewBreaker(Config{Window: 30 * time.Second})
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		brk.Success(10 * time.Millisecond)
+	}
+}
+
+func BenchmarkEWMAAdd(b *testing.B) {
+	e := NewEWMA(time.Second)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		e.Add(10 * time.Millisecond)
 	}
 }

@@ -52,3 +52,25 @@ func TestEviction(t *testing.T) {
 		t.Fatalf("cache should be bounded at 4, has %d", c.Len())
 	}
 }
+
+func BenchmarkCacheSetGet(b *testing.B) {
+	c := New(100_000, 1<<20)
+	key := "bench-key"
+	body := []byte(`{"id":"cmpl-1"}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.Set(key, body, 200, nil, time.Minute)
+		c.Get(key)
+	}
+}
+
+func BenchmarkCacheSetEvict(b *testing.B) {
+	c := New(1024, 1<<20)
+	body := []byte(`{"id":"cmpl-1"}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.Set("key-"+string(rune('a'+i%26))+string(rune('0'+i%10)), body, 200, nil, time.Minute)
+	}
+}

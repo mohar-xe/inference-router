@@ -4,7 +4,7 @@ BUILD   := bin/$(BIN)
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo devel)
 LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 
-.PHONY: build test vet fmt run clean example
+.PHONY: build test bench vet fmt run clean example
 
 build:
 	@mkdir -p bin
@@ -13,6 +13,9 @@ build:
 
 test:
 	go test -race -count=1 ./...
+
+bench:
+	go test -bench . -benchmem -run '^$$' ./...
 
 vet:
 	go vet ./...
