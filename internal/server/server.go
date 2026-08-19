@@ -1,0 +1,886 @@
+// Package server wires the HTTP layer: middleware (recover, request-id,
+// logging, metrics, auth, rate limit), the inference handlers with SSE
+// streaming, health/metrics endpoints, graceful shutdown, and reload hooks.
+package server
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"inference_router/internal/cache"
+	"inference_router/internal/config"
+	"inference_router/internal/metrics"
+	"inference_router/internal/provider"
+	"inference_router/internal/ratelimit"
+	"inference_router/internal/router"
+)
+
+// Server is the HTTP application.
+type Server struct {
+	cfg         atomic.Pointer[config.Config]
+	router      *router.Router
+	metrics     *metrics.Registry
+	log         *Logger
+	limiter     atomic.Pointer[ratelimit.Limiter]
+	cache       atomic.Pointer[cache.Cache]             // shared cache (route rules without max_size)
+	routeCaches atomic.Pointer[map[string]*cache.Cache] // route-scoped caches (rule.max_size > 0)
+
+	// health tracking
+	healthy  atomic.Bool
+	inflight atomic.Int64
+
+	janitorMu sync.Mutex
+	janitors  map[*ratelimit.Limiter]func()
+}
+
+// New builds a Server from a config and attaches the runtime pieces.
+func New(cfg *config.Config, log *Logger) (*Server, error) {
+	// Guard against zero-config construction (tests, misuse): apply field
+	// defaults for the fields the server depends on directly.
+	if cfg.Server.MaxBodyBytes <= 0 {
+		cfg.Server.MaxBodyBytes = 10 << 20
+	}
+	if cfg.Server.ReadHeaderTimeout <= 0 {
+		cfg.Server.ReadHeaderTimeout = 10 * time.Second
+	}
+	if cfg.Server.IdleTimeout <= 0 {
+		cfg.Server.IdleTimeout = 120 * time.Second
+	}
+	m := metrics.NewRegistry()
+	r, err := router.New(cfg, m)
+	if err != nil {
+		return nil, err
+	}
+
+	var lim *ratelimit.Limiter
+	if cfg.RateLimit.Enabled || routesHaveLimits(cfg.Routes) {
+		rules := []ratelimit.Rule{}
+		if cfg.RateLimit.Enabled {
+			rules = append(rules, ratelimit.Rule{Name: "global", RPS: cfg.RateLimit.RPS, Burst: cfg.RateLimit.Burst})
+		}
+		for _, rt := range cfg.Routes {
+			if rt.RateLimit != nil {
+				rules = append(rules, ratelimit.Rule{Name: "route:" + rt.Name, RPS: rt.RateLimit.RPS, Burst: rt.RateLimit.Burst})
+			}
+		}
+		lim = ratelimit.New(rules, 100_000)
+		r.SetLimiter(lim)
+	}
+
+	var c *cache.Cache
+	if cfg.Cache.Enabled {
+		c = cache.New(cfg.Cache.MaxSize, cfg.Cache.MaxEntryBytes)
+	}
+
+	s := &Server{
+		router:  r,
+		metrics: m,
+		log:     log,
+	}
+	s.cfg.Store(cfg)
+	s.healthy.Store(true)
+	if lim != nil {
+		s.limiter.Store(lim)
+		s.janitorStart(lim)
+	}
+	if c != nil {
+		s.cache.Store(c)
+	}
+	s.routeCaches.Store(buildRouteCaches(cfg))
+	s.registerMetrics()
+	return s, nil
+}
+
+// routesHaveLimits reports whether any route defines a rate limit rule.
+func routesHaveLimits(routes []config.Route) bool {
+	for _, rt := range routes {
+		if rt.RateLimit != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// buildRouteCaches creates a scoped cache per route whose cache rule sets an
+// explicit max_size; routes without one share the global cache.
+func buildRouteCaches(cfg *config.Config) *map[string]*cache.Cache {
+	if !cfg.Cache.Enabled {
+		return nil
+	}
+	var m map[string]*cache.Cache
+	for _, rt := range cfg.Routes {
+		if rt.Cache != nil && rt.Cache.MaxSize > 0 {
+			if m == nil {
+				m = make(map[string]*cache.Cache)
+			}
+			m[rt.Name] = cache.New(rt.Cache.MaxSize, cfg.Cache.MaxEntryBytes)
+		}
+	}
+	if m == nil {
+		return nil
+	}
+	return &m
+}
+
+// janitorStart launches the idle-eviction janitor for lim and tracks its
+// stop function so a reload can retire it.
+func (s *Server) janitorStart(lim *ratelimit.Limiter) {
+	stop := lim.Janitor(15 * time.Minute)
+	s.janitorMu.Lock()
+	defer s.janitorMu.Unlock()
+	if s.janitors == nil {
+		s.janitors = make(map[*ratelimit.Limiter]func())
+	}
+	s.janitors[lim] = stop
+}
+
+// janitorStop stops the janitor of lim, if one is running.
+func (s *Server) janitorStop(lim *ratelimit.Limiter) {
+	s.janitorMu.Lock()
+	defer s.janitorMu.Unlock()
+	if stop, ok := s.janitors[lim]; ok {
+		stop()
+		delete(s.janitors, lim)
+	}
+}
+
+// Reload swaps the config and recompiles routing, rate-limit rules, and cache
+// sizing. Circuit breaker state for surviving backends is preserved by the
+// router's Reload. All swapped state is published via atomics so in-flight
+// handlers always observe a consistent snapshot.
+func (s *Server) Reload(ncfg *config.Config) error {
+	if err := s.router.Reload(ncfg); err != nil {
+		return err
+	}
+
+	// Rebuild the rate limiter rules.
+	var lim *ratelimit.Limiter
+	if ncfg.RateLimit.Enabled || routesHaveLimits(ncfg.Routes) {
+		rules := []ratelimit.Rule{}
+		if ncfg.RateLimit.Enabled {
+			rules = append(rules, ratelimit.Rule{Name: "global", RPS: ncfg.RateLimit.RPS, Burst: ncfg.RateLimit.Burst})
+		}
+		for _, rt := range ncfg.Routes {
+			if rt.RateLimit != nil {
+				rules = append(rules, ratelimit.Rule{Name: "route:" + rt.Name, RPS: rt.RateLimit.RPS, Burst: rt.RateLimit.Burst})
+			}
+		}
+		lim = ratelimit.New(rules, 100_000)
+	}
+	if old := s.limiter.Swap(lim); old != nil {
+		s.janitorStop(old)
+	}
+	if lim != nil {
+		s.janitorStart(lim)
+	}
+
+	// Rebuild the cache sizing.
+	var c *cache.Cache
+	if ncfg.Cache.Enabled {
+		c = cache.New(ncfg.Cache.MaxSize, ncfg.Cache.MaxEntryBytes)
+	}
+	s.cache.Store(c)
+	s.routeCaches.Store(buildRouteCaches(ncfg))
+
+	s.cfg.Store(ncfg)
+	return nil
+}
+
+func (s *Server) registerMetrics() {
+	m := s.metrics
+	m.SetHelp("router_requests_total", "Total inference requests handled")
+	m.SetHelp("router_errors_total", "Total upstream + local errors")
+	m.SetHelp("router_upstream_status_total", "Upstream response statuses, by code")
+	m.SetHelp("router_latency_seconds", "Latency of routed requests")
+	m.SetHelp("router_retries_total", "Retry attempts performed")
+	m.SetHelp("router_cache_hits_total", "Cache hits")
+	m.SetHelp("router_rate_limited_total", "Requests rejected by rate limiter")
+	m.SetHelp("router_inflight", "In-flight requests")
+	m.SetHelp("router_breaker_state", "Circuit breaker state per backend (0 closed, 1 open, 2 half_open)")
+	m.SetHelp("router_breaker_trips_total", "Circuit breaker open events per backend")
+}
+
+// Handler returns the root HTTP handler.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/healthz", s.handleHealth)
+	mux.HandleFunc("/livez", s.handleLive)
+	mux.HandleFunc("/metrics", s.handleMetrics)
+
+	mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
+	mux.HandleFunc("/v1/completions", s.handleCompletions)
+	mux.HandleFunc("/v1/embeddings", s.handleEmbeddings)
+	mux.HandleFunc("/v1/models", s.handleModels)
+
+	mux.HandleFunc("/", s.handleNotFound)
+
+	return s.chain(mux)
+}
+
+// chain applies middleware in order.
+func (s *Server) chain(h http.Handler) http.Handler {
+	h = s.recoverMiddleware(h)
+	h = s.logMiddleware(h)
+	h = s.metricsMiddleware(h)
+	h = s.requestIDMiddleware(h)
+	h = s.authMiddleware(h)
+	return h
+}
+
+// Serve starts the HTTP server and blocks until shutdown. It returns once
+// the server has shut down.
+func (s *Server) Serve(ctx context.Context) error {
+	cfg := s.cfg.Load().Server
+	srv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		IdleTimeout:       cfg.IdleTimeout,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		return err
+	}
+	s.log.Info("listening", "addr", cfg.Addr)
+
+	// Background breaker/metrics ticker.
+	go s.pollTicker()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+
+	select {
+	case <-ctx.Done():
+		s.log.Info("shutdown signal received")
+		shCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancel()
+		s.healthy.Store(false)
+		if err := srv.Shutdown(shCtx); err != nil {
+			s.log.Warn("graceful shutdown failed", "err", err)
+			_ = srv.Close()
+			return err
+		}
+		s.log.Info("shutdown complete")
+		return nil
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	}
+}
+
+// pollTicker periodically updates gauges (in-flight, breaker state) and
+// probes backend health endpoints.
+func (s *Server) pollTicker() {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			s.metrics.SetGauge("router_inflight", float64(s.inflight.Load()))
+			s.refreshBreakerGauges()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			s.router.CheckHealth(ctx)
+			cancel()
+		}
+	}
+}
+
+// refreshBreakerGauges publishes per-backend breaker state and trip counts.
+func (s *Server) refreshBreakerGauges() {
+	for _, br := range s.router.Backends() {
+		st := float64(0)
+		trips := float64(0)
+		if br.Breaker() != nil {
+			st = float64(br.Breaker().State())
+			trips = float64(br.Breaker().Trips())
+		}
+		s.metrics.SetGauge("router_breaker_state{backend="+br.Name()+"}", st)
+		s.metrics.SetGauge("router_breaker_trips_total{backend="+br.Name()+"}", trips)
+	}
+}
+
+// ---- middleware ----
+
+// requestIDMiddleware ensures each request carries a request id.
+func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("X-Request-Id")
+		if id == "" {
+			id = newRequestID()
+		}
+		w.Header().Set("X-Request-Id", id)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func newRequestID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// statusWriter captures the response status and byte count for logging.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes += int64(n)
+	return n, err
+}
+
+// logMiddleware logs each request with status and duration.
+func (s *Server) logMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w, status: 200}
+		next.ServeHTTP(sw, r)
+		s.log.Info("request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", sw.status,
+			"bytes", sw.bytes,
+			"duration_ms", float64(time.Since(start).Milliseconds()),
+			"request_id", sw.Header().Get("X-Request-Id"),
+		)
+	})
+}
+
+// metricsMiddleware records request counts, latency, and in-flight.
+func (s *Server) metricsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		s.inflight.Add(1)
+		defer s.inflight.Add(-1)
+		next.ServeHTTP(w, r)
+		s.metrics.Counter("router_requests_total", 1)
+		s.metrics.Histogram("router_latency_seconds", metrics.DefaultLatencyBuckets(), time.Since(start).Seconds())
+	})
+}
+
+// recoverMiddleware converts panics into 500s.
+func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				s.log.Error("panic recovered", "err", rec, "path", r.URL.Path)
+				s.metrics.Counter("router_errors_total", 1)
+				http.Error(w, "internal server error", http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// authMiddleware enforces bearer API keys.
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
+	cfg := s.cfg.Load().Auth
+	exempt := make(map[string]bool)
+	for _, p := range cfg.ExemptPaths {
+		exempt[p] = true
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !cfg.Enabled || exempt[r.URL.Path] {
+			next.ServeHTTP(w, r)
+			return
+		}
+		token := r.Header.Get("Authorization")
+		token = strings.TrimPrefix(token, "Bearer ")
+		token = strings.TrimSpace(token)
+		if token == "" {
+			token = r.Header.Get("X-API-Key")
+		}
+		ok := false
+		for _, k := range cfg.Keys {
+			if subtle.ConstantTimeCompare([]byte(token), []byte(k)) == 1 {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="router"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ---- handlers ----
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if !s.healthy.Load() {
+		http.Error(w, `{"status":"down"}`, http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprint(w, `{"status":"ok"}`)
+}
+
+func (s *Server) handleLive(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprint(w, `{"status":"alive"}`)
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	_, _ = io.WriteString(w, s.metrics.Render())
+}
+
+// body is the parsed request envelope.
+type body struct {
+	Model  string `json:"model"`
+	Stream bool   `json:"stream"`
+}
+
+// inferRequest reads the body, extracts model + stream, and returns the raw
+// bytes for forwarding.
+func (s *Server) inferRequest(w http.ResponseWriter, r *http.Request) ([]byte, body, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.Load().Server.MaxBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "error reading request body", http.StatusBadRequest)
+		return nil, body{}, false
+	}
+	var meta body
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		http.Error(w, `{"error":{"message":"invalid JSON body","type":"invalid_request_error"}}`, http.StatusBadRequest)
+		return nil, body{}, false
+	}
+	if meta.Model == "" {
+		http.Error(w, `{"error":{"message":"missing required field: model","type":"invalid_request_error"}}`, http.StatusBadRequest)
+		return nil, body{}, false
+	}
+	return raw, meta, true
+}
+
+// inferHandler is the shared logic for chat/completions and completions.
+func (s *Server) inferHandler(endpoint string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		raw, meta, ok := s.inferRequest(w, r)
+		if !ok {
+			return
+		}
+
+		// Cache lookup.
+		if !meta.Stream {
+			if rt := s.routeForModel(meta.Model); rt != nil {
+				if cached, hit := s.tryCacheGet(rt, meta.Model, raw); hit {
+					s.writeCached(w, cached)
+					return
+				}
+			}
+		}
+
+		// Rate limiting.
+		if !s.applyRateLimit(w, r, meta.Model) {
+			return
+		}
+
+		header := r.Header.Clone()
+		if meta.Stream {
+			s.streamInfer(w, r, endpoint, meta.Model, raw, header)
+			return
+		}
+		s.syncInfer(w, r, endpoint, meta.Model, raw, header)
+	}
+}
+
+func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+	s.inferHandler("/chat/completions")(w, r)
+}
+
+func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
+	s.inferHandler("/completions")(w, r)
+}
+
+func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
+	raw, meta, ok := s.inferRequest(w, r)
+	if !ok {
+		return
+	}
+	if !s.applyRateLimit(w, r, meta.Model) {
+		return
+	}
+	if rt := s.routeForModel(meta.Model); rt != nil {
+		if cached, hit := s.tryCacheGet(rt, meta.Model, raw); hit {
+			s.writeCached(w, cached)
+			return
+		}
+	}
+	out, err := s.router.Execute(r.Context(), meta.Model, "/embeddings", raw, r.Header.Clone())
+	if err != nil {
+		if out != nil {
+			s.metrics.Counter(fmt.Sprintf("router_upstream_status_total{code=%d}", out.StatusCode), 1)
+			if out.StatusCode >= 400 {
+				s.writeUpstreamError(w, out.StatusCode, out.FinalError, out.Result)
+				return
+			}
+		}
+		s.metrics.Counter("router_errors_total", 1)
+		http.Error(w, `{"error":{"message":"upstream unavailable","type":"upstream_error"}}`, http.StatusBadGateway)
+		return
+	}
+	s.metrics.Counter(fmt.Sprintf("router_upstream_status_total{code=%d}", out.Result.StatusCode), 1)
+	if rt := s.routeForModel(meta.Model); rt != nil {
+		s.storeCache(rt, meta.Model, raw, out.Result)
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("X-Backend", out.Backend)
+	if rt := s.routeForModel(meta.Model); rt != nil {
+		h.Set("X-Route-Name", rt.Name())
+	}
+	w.WriteHeader(out.Result.StatusCode)
+	_, _ = w.Write(out.Result.Body)
+}
+
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	// The router does not own model catalogs; return a summary from the
+	// configured routes and backends.
+	type modelEntry struct {
+		ID       string   `json:"id"`
+		Object   string   `json:"object"`
+		Backends []string `json:"backends"`
+	}
+	var list []modelEntry
+	seen := map[string]bool{}
+	for _, rt := range s.cfg.Load().Routes {
+		for _, m := range rt.Models {
+			seen[m] = true
+		}
+	}
+	// Enumerate configured models from routes.
+	for model := range seen {
+		entry := modelEntry{ID: model, Object: "model"}
+		// attach backend names of the route
+		if info := s.router.Route(model); info != nil {
+			entry.Backends = append(entry.Backends, info.Backends()...)
+		}
+		list = append(list, entry)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": list})
+}
+
+func (s *Server) handleNotFound(w http.ResponseWriter, r *http.Request) {
+	http.NotFound(w, r)
+}
+
+// applyRateLimit checks global + route limits and rejects if exceeded.
+func (s *Server) applyRateLimit(w http.ResponseWriter, r *http.Request, model string) bool {
+	lim := s.limiter.Load()
+	if lim == nil {
+		return true
+	}
+	cfg := s.cfg.Load()
+	rt := s.routeForModel(model)
+	keys := cfg.RateLimit.Keys
+	if len(keys) == 0 {
+		keys = []string{"ip", "tenant", "model"}
+	}
+
+	check := func(rule string, kvs []string) bool {
+		key := strings.Join(kvs, "\x1f")
+		res := lim.Allow(rule, key)
+		if !res.Allowed {
+			s.metrics.Counter("router_rate_limited_total", 1)
+			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(res.RetryAfter.Seconds())+1))
+			w.Header().Set("X-RateLimit-Limit", fmt.Sprintf("%.0f", res.Limit))
+			http.Error(w, `{"error":{"message":"rate limit exceeded","type":"rate_limit_error"}}`, http.StatusTooManyRequests)
+			return false
+		}
+		return true
+	}
+
+	// Build dimension values.
+	var ip, tenant, modelV string
+	ip = clientIP(r)
+	tenant = r.Header.Get("X-Tenant-ID")
+	modelV = model
+
+	// Global rule.
+	if cfg.RateLimit.Enabled {
+		kvs := make([]string, 0, len(keys))
+		for _, k := range keys {
+			switch k {
+			case "ip":
+				kvs = append(kvs, "ip:"+ip)
+			case "tenant":
+				kvs = append(kvs, "tenant:"+tenant)
+			case "model":
+				kvs = append(kvs, "model:"+modelV)
+			}
+		}
+		if !check("global", kvs) {
+			return false
+		}
+	}
+	// Route rule.
+	if rt != nil && rt.Cfg().RateLimit != nil {
+		rkeys := rt.Cfg().RateLimit.Keys
+		if len(rkeys) == 0 {
+			rkeys = keys
+		}
+		kvs := make([]string, 0, len(rkeys))
+		for _, k := range rkeys {
+			switch k {
+			case "ip":
+				kvs = append(kvs, "ip:"+ip)
+			case "tenant":
+				kvs = append(kvs, "tenant:"+tenant)
+			case "model":
+				kvs = append(kvs, "model:"+modelV)
+			}
+		}
+		if !check("route:"+rt.Cfg().Name, kvs) {
+			return false
+		}
+	}
+	return true
+}
+
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if i := strings.IndexByte(xff, ','); i >= 0 {
+			return strings.TrimSpace(xff[:i])
+		}
+		return strings.TrimSpace(xff)
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+// routeForModel returns the route for a model, or the catch-all.
+func (s *Server) routeForModel(model string) *router.RouteInfo {
+	return s.router.Route(model)
+}
+
+// cacheFor returns the cache serving a route's cache rule: a route-scoped
+// cache when the rule sets max_size, otherwise the shared cache.
+func (s *Server) cacheFor(rt *router.RouteInfo) *cache.Cache {
+	if rt == nil || rt.Cfg().Cache == nil {
+		return nil
+	}
+	if rt.Cfg().Cache.MaxSize > 0 {
+		if rcs := s.routeCaches.Load(); rcs != nil {
+			return (*rcs)[rt.Name()]
+		}
+		return nil
+	}
+	return s.cache.Load()
+}
+
+// tryCacheGet looks up the cache key for a request.
+func (s *Server) tryCacheGet(rt *router.RouteInfo, model string, raw []byte) (*cache.Item, bool) {
+	c := s.cacheFor(rt)
+	if c == nil {
+		return nil, false
+	}
+	crule := rt.Cfg().Cache
+	key := s.cacheKey(model, raw, cacheMatchBody(crule))
+	it, ok := c.Get(key)
+	if ok {
+		s.metrics.Counter("router_cache_hits_total", 1)
+	}
+	return it, ok
+}
+
+// cacheMatchBody reports whether a route's cache key includes the request
+// body. MatchBody defaults to true; a nil rule means no caching at all.
+func cacheMatchBody(crule *config.CacheRule) bool {
+	if crule == nil || crule.MatchBody == nil {
+		return true
+	}
+	return *crule.MatchBody
+}
+
+func (s *Server) cacheKey(model string, raw []byte, matchBody bool) string {
+	h := sha256.New()
+	io.WriteString(h, model+"\x00")
+	if matchBody {
+		h.Write(raw)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// storeCache puts a successful non-streaming response into the cache.
+func (s *Server) storeCache(rt *router.RouteInfo, model string, raw []byte, res *provider.Result) {
+	if rt == nil || rt.Cfg().Cache == nil {
+		return
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return // never cache error responses
+	}
+	c := s.cacheFor(rt)
+	if c == nil {
+		return
+	}
+	crule := rt.Cfg().Cache
+	key := s.cacheKey(model, raw, cacheMatchBody(crule))
+	c.Set(key, res.Body, res.StatusCode, res.Header, crule.TTL)
+}
+
+// writeCached writes a cached response back to the client.
+func (s *Server) writeCached(w http.ResponseWriter, it *cache.Item) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("X-Cache", "HIT")
+	for k, vs := range it.Headers {
+		if k == "Content-Type" || k == "Content-Length" || strings.HasPrefix(k, "X-") {
+			continue
+		}
+		for _, v := range vs {
+			h.Add(k, v)
+		}
+	}
+	w.WriteHeader(it.Status)
+	_, _ = w.Write(it.Body)
+}
+
+// syncInfer executes a non-streaming routed request.
+func (s *Server) syncInfer(w http.ResponseWriter, r *http.Request, endpoint, model string, raw []byte, header http.Header) {
+	out, err := s.router.Execute(r.Context(), model, endpoint, raw, header)
+	if err != nil {
+		if out != nil && out.StatusCode >= 400 && out.Result != nil {
+			s.writeUpstreamError(w, out.StatusCode, out.FinalError, out.Result)
+			return
+		}
+		s.metrics.Counter("router_errors_total", 1)
+		s.writeUpstreamError(w, http.StatusBadGateway, err, nil)
+		return
+	}
+	// Record upstream status.
+	s.metrics.Counter(fmt.Sprintf("router_upstream_status_total{code=%d}", out.Result.StatusCode), 1)
+	// Cache store.
+	if rt := s.routeForModel(model); rt != nil && !out.FromCache {
+		s.storeCache(rt, model, raw, out.Result)
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("X-Backend", out.Backend)
+	h.Set("X-Route-Name", func() string {
+		if rt := s.routeForModel(model); rt != nil {
+			return rt.Cfg().Name
+		}
+		return ""
+	}())
+	w.WriteHeader(out.Result.StatusCode)
+	_, _ = w.Write(out.Result.Body)
+}
+
+// writeUpstreamError copies an upstream error response (or synthesizes one).
+func (s *Server) writeUpstreamError(w http.ResponseWriter, code int, err error, res *provider.Result) {
+	msg := "upstream error"
+	if err != nil {
+		msg = err.Error()
+	}
+	body := []byte(`{"error":{"message":` + jsonString(msg) + `,"type":"upstream_error"}}`)
+	if res != nil && len(res.Body) > 0 {
+		// Preserve the upstream error body when present.
+		var probe map[string]any
+		if json.Unmarshal(res.Body, &probe) == nil {
+			body = res.Body
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+// writeStreamError writes an error response for a failed stream.
+func (s *Server) writeStreamError(w http.ResponseWriter, code int, err error) {
+	msg := "upstream stream error"
+	if err != nil {
+		msg = err.Error()
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(code)
+	// Still emit an SSE error frame so streaming clients are not left hanging.
+	fmt.Fprintf(w, "event: error\ndata: %s\n\n", jsonString(msg))
+}
+
+// streamInfer streams a routed response to the client as SSE.
+func (s *Server) streamInfer(w http.ResponseWriter, r *http.Request, endpoint, model string, raw []byte, header http.Header) {
+	out, err := s.router.Stream(r.Context(), model, endpoint, raw, header)
+	if err != nil || (out != nil && out.Error != nil) {
+		s.metrics.Counter("router_errors_total", 1)
+		if out != nil {
+			s.metrics.Counter(fmt.Sprintf("router_upstream_status_total{code=%d}", out.Status), 1)
+			if out.Status >= 400 {
+				s.writeStreamError(w, out.Status, out.Error)
+				return
+			}
+		}
+		http.Error(w, `{"error":{"message":"upstream unavailable","type":"upstream_error"}}`, http.StatusBadGateway)
+		return
+	}
+	s.metrics.Counter(fmt.Sprintf("router_upstream_status_total{code=%d}", out.Status), 1)
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Backend", out.Backend)
+	// Flush headers so the client sees the 200 + stream start.
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	br := bufio.NewReader(out.Stream.Body)
+	defer out.Stream.Body.Close()
+
+	// Relay SSE frames, tracking client disconnects so the upstream body is
+	// drained/cancelled promptly.
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := br.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				break // client gone
+			}
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+}
