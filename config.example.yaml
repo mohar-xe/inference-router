@@ -1,0 +1,116 @@
+# Example production configuration for the inference router.
+#
+# Env placeholders: every scalar supports ${VAR} (must be set) and
+# ${VAR:default}. Quote values containing ':' when using the default form to
+# avoid YAML flow-mapping ambiguity (e.g. api_key: "${KEY:default}"). The
+# router refuses to start if a required ${VAR} is unset.
+
+server:
+  addr: ":8080"
+  shutdown_timeout: 15s
+  read_header_timeout: 10s
+  idle_timeout: 120s
+  max_body_bytes: 10485760      # 10 MiB
+
+logging:
+  level: info                   # debug | info | warn | error
+  json: true                    # JSON lines for log aggregation
+
+auth:
+  enabled: true
+  keys:
+    - ${ROUTER_API_KEY}         # static bearer tokens accepted on /v1/*
+  exempt_paths:
+    - /healthz
+    - /livez
+    - /metrics
+
+# Default (global) rate limit applied when a route has no specific rule.
+# Keys select the dimensions each bucket is keyed on: ip | tenant | model.
+rate_limit:
+  enabled: true
+  rps: 120
+  burst: 240
+  keys: [ip, tenant, model]
+
+# Exact-match response cache. Only routes with a cache rule participate.
+cache:
+  enabled: true
+  default_ttl: 60s
+  max_size: 10000
+  max_entry_bytes: 65536       # don't cache responses larger than 64 KiB
+
+retry:
+  max_attempts: 3              # total attempts across backends (incl. first)
+  backoff_base: 200ms
+  max_backoff: 10s
+  retry_on_timeout: true
+  retry_statuses: []           # extra statuses beyond 429/5xx to retry
+  backend_cooldown: 500ms
+
+# Per-backend circuit breaker.
+breaker:
+  enabled: true
+  window: 30s                  # sliding window over outcomes
+  failure_threshold: 5         # min failures in window to trip
+  failure_rate: 0.5            # failure ratio required to trip
+  min_samples: 10              # min window samples before tripping
+  cooldown: 30s                # time in open before probing
+  half_open_max: 1             # concurrent probe requests
+  success_threshold: 2         # consecutive probe successes to close
+  slow_latency: 10s            # reject backend if EWMA latency exceeds this
+
+backends:
+  - name: openai-primary
+    base_url: https://api.openai.com
+    protocol: openai
+    api_version: v1
+    api_key: ${OPENAI_API_KEY} # omit to forward the caller's key
+    weight: 3                  # used by the 'weighted' strategy
+    priority: 1                # used by the 'priority' strategy
+    capacity: 0                # 0 = unlimited concurrent requests
+    timeout: 120s
+    health_path: /healthz
+    headers: {}                # extra headers added to every upstream request
+    model_map: []              # local model -> upstream model rewrites
+
+  - name: anthropic-flashy
+    base_url: https://api.anthropic.com
+    protocol: anthropic
+    api_version: "2023-06-01"
+    api_key: ${ANTHROPIC_API_KEY}
+    # Prefix every forwarded model name with "claude-".
+    model_prefix: ""
+
+  - name: self-hosted
+    base_url: http://localhost:8000
+    protocol: openai
+    api_key: ""
+    weight: 1
+    priority: 3
+    capacity: 16
+
+routes:
+  # Route chat traffic for the flagship models; latency strategy picks the
+  # backend with the lowest EWMA latency, fallback on failures.
+  - name: fast-chat
+    models: [gpt-4o, gpt-4o-mini, claude-3-5-sonnet]
+    strategy: latency
+    backends: [openai-primary, anthropic-flashy, self-hosted]
+    rate_limit:
+      rps: 60
+      burst: 120
+      keys: [ip, model]
+    cache:
+      ttl: 30s
+      match_body: true        # default true; include the body in the cache key
+    # model_rewrite:           # route-level rewrite applied before backend maps
+    #   map:
+    #     - from: gpt-4o
+    #       to: gpt-4o-2026-08
+
+  # A catch-all route with no model list catches every other model.
+  - name: default
+    models: []
+    strategy: latency
+    backends: [self-hosted, openai-primary]
