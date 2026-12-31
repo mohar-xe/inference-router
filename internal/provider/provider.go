@@ -185,7 +185,9 @@ func (b *Backend) endpointURL(endpoint string) (string, error) {
 	if b.apiVersion != "" {
 		parts = append(parts, b.apiVersion)
 	}
-	parts = append(parts, endpoint)
+	if endpoint = strings.Trim(endpoint, "/"); endpoint != "" {
+		parts = append(parts, endpoint)
+	}
 	u := strings.Join(parts, "/")
 	if _, err := url.Parse(u); err != nil {
 		return "", err

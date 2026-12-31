@@ -506,3 +506,35 @@ func BenchmarkServerChatCompletion(b *testing.B) {
 		}
 	})
 }
+
+// Handlers pass endpoints with a leading slash ("/chat/completions"); the
+// upstream path must still be a clean single-slash join.
+func TestServerUpstreamPathsHaveNoDoubleSlash(t *testing.T) {
+	paths := make(chan string, 3)
+	_, ts := newTestServer(t, func(c *config.Config) {
+		c.Backends[0].APIVersion = "v1"
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.Path
+		fmt.Fprint(w, `{}`)
+	}))
+
+	cases := []struct{ route, body, want string }{
+		{"/v1/chat/completions", chatBody("gpt-4"), "/v1/chat/completions"},
+		{"/v1/completions", `{"model":"gpt-4","prompt":"hi"}`, "/v1/completions"},
+		{"/v1/embeddings", `{"model":"gpt-4","input":"hi"}`, "/v1/embeddings"},
+	}
+	for _, tc := range cases {
+		resp, err := http.Post(ts.URL+tc.route, "application/json", strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("POST %s: %v", tc.route, err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s: status %d", tc.route, resp.StatusCode)
+		}
+		if got := <-paths; got != tc.want {
+			t.Errorf("POST %s: upstream path = %q, want %q", tc.route, got, tc.want)
+		}
+	}
+}
