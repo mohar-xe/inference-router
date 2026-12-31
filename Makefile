@@ -4,7 +4,7 @@ BUILD   := bin/$(BIN)
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo devel)
 LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 
-.PHONY: build test bench vet fmt run clean example
+.PHONY: build test bench vet fmt fmt-check ci run clean example
 
 build:
 	@mkdir -p bin
@@ -19,10 +19,14 @@ bench:
 
 vet:
 	go vet ./...
-	gofmt -l cmd internal
 
 fmt:
 	gofmt -w cmd internal
+
+fmt-check:
+	@test -z "$$(gofmt -l cmd internal)" || (gofmt -l cmd internal; exit 1)
+
+ci: fmt-check vet test build
 
 run:
 	go run $(CMD) -config config.yaml

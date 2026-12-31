@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -239,6 +240,248 @@ func TestServerStreaming(t *testing.T) {
 	joined := strings.Join(frames, "\n")
 	if !strings.Contains(joined, `"id":"1"`) || !strings.Contains(joined, "[DONE]") {
 		t.Fatalf("unexpected SSE frames: %q", joined)
+	}
+}
+
+// TestServerStreamingFlushesFirstFrame verifies the first SSE frame reaches
+// the client before the upstream finishes its stream, even through the
+// logging statusWriter middleware.
+func TestServerEmbeddingsCacheHitSkipsRateLimit(t *testing.T) {
+	var hits atomic.Int64
+	_, ts := newTestServer(t, func(c *config.Config) {
+		c.Cache.Enabled = true
+		c.Cache.DefaultTTL = time.Minute
+		c.Cache.MaxSize = 10
+		c.Cache.MaxEntryBytes = 1 << 20
+		c.Routes[0].Cache = &config.CacheRule{TTL: time.Minute}
+		c.RateLimit.Enabled = true
+		c.RateLimit.RPS = 0.001
+		c.RateLimit.Burst = 1
+		c.RateLimit.Keys = []string{"ip"}
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"embedding":[0.1]}]}`)
+	}))
+
+	post := func(body string) int {
+		resp, err := http.Post(ts.URL+"/v1/embeddings", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST embeddings: %v", err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	body := `{"model":"gpt-4","input":"hello"}`
+	if got := post(body); got != 200 {
+		t.Fatalf("first embeddings = %d, want 200", got)
+	}
+	// Cache hit must bypass the rate limiter even though the burst is spent.
+	if got := post(body); got != 200 {
+		t.Fatalf("cached embeddings = %d, want 200 (cache must precede rate limit)", got)
+	}
+	if got := post(`{"model":"gpt-4","input":"other"}`); got != http.StatusTooManyRequests {
+		t.Fatalf("uncached embeddings over limit = %d, want 429", got)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 upstream hit, got %d", hits.Load())
+	}
+}
+
+func TestServerSync503RecordsMetricsAndPassesBody(t *testing.T) {
+	s, ts := newTestServer(t, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"error":{"message":"backend overloaded"}}`)
+	}))
+	resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(chatBody("gpt-4")))
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "backend overloaded") {
+		t.Fatalf("expected upstream 503 body passthrough, got %s", body)
+	}
+	render := s.metrics.Render()
+	if !strings.Contains(render, `router_upstream_status_total{code=503} 1`) {
+		t.Fatalf("missing 503 upstream status counter:\n%s", render)
+	}
+	if !strings.Contains(render, "router_errors_total 1") {
+		t.Fatalf("missing error counter:\n%s", render)
+	}
+}
+
+func TestServerReadyzBackendHealth(t *testing.T) {
+	var healthOK atomic.Bool
+	healthOK.Store(false)
+	s, ts := newTestServer(t, func(c *config.Config) {
+		c.Server.RequireHealthyBackend = true
+		c.Backends[0].HealthPath = "/healthz"
+		c.Backends[0].HealthCheck = "on"
+		c.Backends[0].HealthTimeout = 200 * time.Millisecond
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			if healthOK.Load() {
+				w.WriteHeader(http.StatusOK)
+			} else {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+			return
+		}
+		fmt.Fprint(w, `{}`)
+	}))
+
+	getReady := func() int {
+		resp, err := http.Get(ts.URL + "/readyz")
+		if err != nil {
+			t.Fatalf("GET /readyz: %v", err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	s.router.CheckHealth(context.Background())
+	if got := getReady(); got != http.StatusServiceUnavailable {
+		t.Fatalf("readyz with all backends unhealthy = %d, want 503", got)
+	}
+	healthOK.Store(true)
+	s.router.CheckHealth(context.Background())
+	if got := getReady(); got != http.StatusOK {
+		t.Fatalf("readyz after recovery = %d, want 200", got)
+	}
+}
+
+func TestServerAuthReloadRotation(t *testing.T) {
+	s, ts := newTestServer(t, func(c *config.Config) {
+		c.Auth.Enabled = true
+		c.Auth.Keys = []string{"old-key"}
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "{}")
+	}))
+
+	post := func(key string) int {
+		req, _ := http.NewRequest("POST", ts.URL+"/v1/chat/completions", strings.NewReader(chatBody("gpt-4")))
+		if key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := post("old-key"); got != 200 {
+		t.Fatalf("old key before reload = %d, want 200", got)
+	}
+
+	next := *s.cfg.Load()
+	next.Auth = config.Auth{Enabled: true, Keys: []string{"new-key"}}
+	if err := s.Reload(&next); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if got := post("old-key"); got != 401 {
+		t.Fatalf("old key after rotation = %d, want 401", got)
+	}
+	if got := post("new-key"); got != 200 {
+		t.Fatalf("new key after rotation = %d, want 200", got)
+	}
+
+	// Disable auth: no key now works.
+	next = *s.cfg.Load()
+	next.Auth = config.Auth{Enabled: false}
+	if err := s.Reload(&next); err != nil {
+		t.Fatalf("Reload disable: %v", err)
+	}
+	if got := post(""); got != 200 {
+		t.Fatalf("auth disabled = %d, want 200", got)
+	}
+
+	// Exempt path: no key works for the exempt route only.
+	next = *s.cfg.Load()
+	next.Auth = config.Auth{Enabled: true, Keys: []string{"new-key"}, ExemptPaths: []string{"/v1/chat/completions"}}
+	if err := s.Reload(&next); err != nil {
+		t.Fatalf("Reload exempt: %v", err)
+	}
+	if got := post(""); got != 200 {
+		t.Fatalf("exempt path without key = %d, want 200", got)
+	}
+}
+
+func TestServerStreamingFlushesFirstFrame(t *testing.T) {
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	_, ts := newTestServer(t, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		fmt.Fprint(w, "data: {\"id\":\"first\"}\n\n")
+		fl.Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		fl.Flush()
+	}))
+
+	req, _ := http.NewRequest("POST", ts.URL+"/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4","stream":true,"messages":[]}`))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	defer resp.Body.Close()
+
+	lineCh := make(chan string, 1)
+	go func() {
+		br := bufio.NewReader(resp.Body)
+		line, _ := br.ReadString('\n')
+		lineCh <- line
+	}()
+	select {
+	case line := <-lineCh:
+		if !strings.Contains(line, `"id":"first"`) {
+			t.Fatalf("unexpected first line: %q", line)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first SSE frame did not arrive before upstream EOF (flushing broken)")
+	}
+	close(release)
+	rest, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(rest), "[DONE]") {
+		t.Fatalf("expected [DONE] after release, got %q", rest)
+	}
+}
+
+func TestServerRedirectLocationForwarded(t *testing.T) {
+	_, ts := newTestServer(t, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://example.com/moved")
+		w.WriteHeader(http.StatusFound)
+	}))
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(chatBody("gpt-4")))
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302, got %d", resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != "https://example.com/moved" {
+		t.Fatalf("Location not forwarded: %q", loc)
 	}
 }
 

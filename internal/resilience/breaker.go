@@ -119,9 +119,10 @@ func NewBreaker(cfg Config) *Breaker {
 		cap = 65536
 	}
 	return &Breaker{
-		cfg:  cfg,
-		ring: make([]sample, cap),
-		now:  time.Now,
+		cfg:     cfg,
+		ring:    make([]sample, cap),
+		now:     time.Now,
+		latency: *NewEWMA(cfg.Window),
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 
 	"inference_router/internal/config"
 	"inference_router/internal/metrics"
+	"inference_router/internal/resilience"
 )
 
 // mustConfig builds a valid config with two local mock backends.
@@ -389,6 +390,7 @@ func TestRouterHealthCheck(t *testing.T) {
 	cfg := mustConfig(t)
 	cfg.Backends[0].BaseURL = srv.URL
 	cfg.Backends[0].HealthPath = "/healthz"
+	cfg.Backends[1].Disabled = true // avoid an unrelated DNS lookup when mock-a is down
 	r, err := New(cfg, metrics.NewRegistry())
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -411,6 +413,195 @@ func TestRouterHealthCheck(t *testing.T) {
 	}
 	if out.StatusCode != 200 {
 		t.Fatalf("expected 200, got %d", out.StatusCode)
+	}
+}
+
+// TestStreamHoldsCapacityUntilBodyClosed: with capacity 1, opening a second
+// stream blocks until the first stream body is closed.
+func TestStreamHoldsCapacityUntilBodyClosed(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		fmt.Fprint(w, "data: {\"id\":\"x\"}\n\n")
+		fl.Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	cfg := mustConfig(t)
+	cfg.Retry.MaxAttempts = 1
+	cfg.Backends[0].BaseURL = srv.URL
+	cfg.Backends[0].Capacity = 1
+	cfg.Backends[1].Disabled = true
+	r, err := New(cfg, metrics.NewRegistry())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	body := []byte(`{"model":"gpt-4","stream":true}`)
+	first, err := r.Stream(context.Background(), "gpt-4", "/chat/completions", body, nil)
+	if err != nil {
+		t.Fatalf("first Stream: %v", err)
+	}
+	<-started
+
+	secondCh := make(chan error, 1)
+	go func() {
+		s, err := r.Stream(context.Background(), "gpt-4", "/chat/completions", body, nil)
+		if err == nil {
+			s.Stream.Body.Close()
+		}
+		secondCh <- err
+	}()
+	select {
+	case err := <-secondCh:
+		t.Fatalf("second stream completed while first body still open: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	select {
+	case <-started:
+		t.Fatal("second upstream request started before first stream body closed")
+	default:
+	}
+
+	// Closing the first body releases the capacity slot.
+	first.Stream.Body.Close()
+	select {
+	case err := <-secondCh:
+		if err != nil {
+			t.Fatalf("second Stream after release: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second stream stayed blocked after first body close")
+	}
+}
+
+// TestRouterHealthCheckDisabled: health_check: off keeps a backend eligible
+// even when its health path would 404.
+func TestRouterHealthCheckDisabled(t *testing.T) {
+	var healthHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			healthHits.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"ok"}`)
+	}))
+	defer srv.Close()
+
+	cfg := mustConfig(t)
+	cfg.Backends[0].BaseURL = srv.URL
+	cfg.Backends[0].HealthPath = "/healthz"
+	cfg.Backends[0].HealthCheck = "off"
+	cfg.Backends[1].Disabled = true
+	r, err := New(cfg, metrics.NewRegistry())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	r.CheckHealth(context.Background())
+	if healthHits.Load() != 0 {
+		t.Fatalf("disabled health check was probed %d times", healthHits.Load())
+	}
+	if _, err := r.Execute(context.Background(), "gpt-4", "/chat/completions", []byte(`{"model":"gpt-4"}`), nil); err != nil {
+		t.Fatalf("Execute with health_check off: %v", err)
+	}
+}
+
+// TestRouterHealthChecksConcurrent: two slow probes must be in flight at the
+// same time rather than serialised.
+func TestRouterHealthChecksConcurrent(t *testing.T) {
+	hit := make(chan string, 2)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	mk := func(name string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hit <- name
+			<-release
+			w.WriteHeader(http.StatusOK)
+		}))
+	}
+	a, b := mk("a"), mk("b")
+	defer a.Close()
+	defer b.Close()
+
+	cfg := mustConfig(t)
+	cfg.Backends[0].BaseURL = a.URL
+	cfg.Backends[0].HealthPath = "/healthz"
+	cfg.Backends[0].HealthCheck = "on"
+	cfg.Backends[1].BaseURL = b.URL
+	cfg.Backends[1].HealthPath = "/healthz"
+	cfg.Backends[1].HealthCheck = "on"
+	r, err := New(cfg, metrics.NewRegistry())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		r.CheckHealth(context.Background())
+		close(done)
+	}()
+	for i := 0; i < 2; i++ {
+		select {
+		case <-hit:
+		case <-time.After(time.Second):
+			t.Fatal("health probes were not concurrent")
+		}
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("CheckHealth did not finish")
+	}
+}
+
+// TestRouterHealthCheckPerBackendTimeout: a hanging probe is bounded by the
+// backend's health_timeout.
+func TestRouterHealthCheckPerBackendTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	cfg := mustConfig(t)
+	cfg.Backends[0].BaseURL = srv.URL
+	cfg.Backends[0].HealthPath = "/healthz"
+	cfg.Backends[0].HealthCheck = "on"
+	cfg.Backends[0].HealthTimeout = 50 * time.Millisecond
+	cfg.Backends[1].Disabled = true
+	r, err := New(cfg, metrics.NewRegistry())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	r.CheckHealth(ctx)
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("health probe not bounded by health_timeout: took %v", elapsed)
+	}
+	if r.AnyHealthyBackend() {
+		t.Fatal("timed-out backend should be unhealthy")
 	}
 }
 
@@ -480,6 +671,147 @@ func TestNoModelFieldPassthrough(t *testing.T) {
 	_, err := r.Execute(context.Background(), "gpt-4", "/chat/completions", []byte(`{"my-other-key":1,"model":"gpt-4"}`), nil)
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
+	}
+}
+
+// TestRouterClientErrorsDoNotTripBreaker: 4xx client errors are not backend
+// faults and must not feed the breaker or park the backend.
+func TestRouterClientErrorsDoNotTripBreaker(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":{"message":"bad request"}}`)
+	}))
+	defer srv.Close()
+
+	cfg := mustConfig(t)
+	cfg.Backends[0].BaseURL = srv.URL
+	cfg.Backends[1].BaseURL = srv.URL
+	r, err := New(cfg, metrics.NewRegistry())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		out, err := r.Execute(context.Background(), "gpt-4", "/chat/completions", []byte(`{"model":"gpt-4"}`), nil)
+		if err != nil {
+			t.Fatalf("Execute #%d: %v", i, err)
+		}
+		if out.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 passthrough, got %d", out.StatusCode)
+		}
+	}
+	for _, br := range r.backends {
+		if br.breaker.State() != 0 || br.breaker.Trips() != 0 {
+			t.Fatalf("backend %s breaker tripped on client errors: state=%v trips=%d", br.cfg.Name, br.breaker.State(), br.breaker.Trips())
+		}
+		if br.cooledDown() {
+			t.Fatalf("backend %s was parked on client error", br.cfg.Name)
+		}
+	}
+}
+
+// TestRouterCallerCancelDoesNotFeedBreaker: a client disconnect during a slow
+// call is not a backend failure.
+func TestRouterCallerCancelDoesNotFeedBreaker(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	cfg := mustConfig(t)
+	cfg.Backends[0].BaseURL = srv.URL
+	cfg.Backends[1].BaseURL = srv.URL
+	for i := range cfg.Backends {
+		cfg.Backends[i].Timeout = 10 * time.Second
+	}
+	r, err := New(cfg, metrics.NewRegistry())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Execute(ctx, "gpt-4", "/chat/completions", []byte(`{"model":"gpt-4"}`), nil)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("request never reached upstream")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Execute did not return on cancel")
+	}
+	for _, br := range r.backends {
+		if br.breaker.State() != 0 || br.breaker.Trips() != 0 {
+			t.Fatalf("backend %s breaker fed on caller cancel: state=%v trips=%d", br.cfg.Name, br.breaker.State(), br.breaker.Trips())
+		}
+		if br.cooledDown() {
+			t.Fatalf("backend %s was parked on caller cancel", br.cfg.Name)
+		}
+	}
+}
+
+// TestRouterRedirectNotFailure: 3xx stops retrying and is not a backend fault.
+func TestRouterRedirectNotFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "https://example.com/moved")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+
+	cfg := mustConfig(t)
+	cfg.Backends[0].BaseURL = srv.URL
+	cfg.Backends[1].BaseURL = srv.URL
+	r, err := New(cfg, metrics.NewRegistry())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	out, err := r.Execute(context.Background(), "gpt-4", "/chat/completions", []byte(`{"model":"gpt-4"}`), nil)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if out.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302, got %d", out.StatusCode)
+	}
+	for _, br := range r.backends {
+		if br.breaker.State() != 0 || br.breaker.Trips() != 0 {
+			t.Fatalf("backend %s breaker tripped on redirect", br.cfg.Name)
+		}
+	}
+}
+
+// TestLatencyStrategyReordersAfterSamples verifies recorded EWMA latencies
+// change candidate order for the latency strategy.
+func TestLatencyStrategyReordersAfterSamples(t *testing.T) {
+	brkCfg := resilience.Config{Window: time.Minute}
+	a := &backendRuntime{cfg: config.Backend{Name: "a"}, breaker: resilience.NewBreaker(brkCfg)}
+	b := &backendRuntime{cfg: config.Backend{Name: "b"}, breaker: resilience.NewBreaker(brkCfg)}
+	a.healthy.Store(true)
+	b.healthy.Store(true)
+	r := &Router{}
+	rt := &routeRuntime{cfg: config.Route{Strategy: config.StrategyLatency}, backends: []*backendRuntime{a, b}}
+
+	if got := r.resolveBackends(rt); got[0].cfg.Name != "a" {
+		t.Fatalf("initial order should keep config order a first, got %s", got[0].cfg.Name)
+	}
+	a.breaker.Success(500 * time.Millisecond)
+	b.breaker.Success(5 * time.Millisecond)
+	if got := r.resolveBackends(rt); got[0].cfg.Name != "b" {
+		t.Fatalf("expected faster b first after samples, got %s", got[0].cfg.Name)
 	}
 }
 

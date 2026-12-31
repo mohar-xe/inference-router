@@ -219,12 +219,13 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/healthz", s.handleHealth)
+	mux.HandleFunc("/readyz", s.handleReady)
 	mux.HandleFunc("/livez", s.handleLive)
 	mux.HandleFunc("/metrics", s.handleMetrics)
 
-	mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
-	mux.HandleFunc("/v1/completions", s.handleCompletions)
-	mux.HandleFunc("/v1/embeddings", s.handleEmbeddings)
+	mux.HandleFunc("/v1/chat/completions", s.handleInference(inferEndpoint{path: "/chat/completions", stream: true}))
+	mux.HandleFunc("/v1/completions", s.handleInference(inferEndpoint{path: "/completions", stream: true}))
+	mux.HandleFunc("/v1/embeddings", s.handleInference(inferEndpoint{path: "/embeddings"}))
 	mux.HandleFunc("/v1/models", s.handleModels)
 
 	mux.HandleFunc("/", s.handleNotFound)
@@ -358,6 +359,26 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// Flush forwards to the underlying ResponseWriter so SSE frames are flushed
+// per frame even while the response is wrapped for logging.
+func (w *statusWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap exposes the underlying ResponseWriter to http.ResponseController.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// Hijack forwards to the underlying ResponseWriter when supported.
+func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := w.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, http.ErrNotSupported
+	}
+	return h.Hijack()
+}
+
 // logMiddleware logs each request with status and duration.
 func (s *Server) logMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -401,17 +422,20 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// authMiddleware enforces bearer API keys.
+// authMiddleware enforces bearer API keys. Auth config is read per request so
+// key rotation, enable/disable, and exempt-path changes take effect on reload.
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
-	cfg := s.cfg.Load().Auth
-	exempt := make(map[string]bool)
-	for _, p := range cfg.ExemptPaths {
-		exempt[p] = true
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !cfg.Enabled || exempt[r.URL.Path] {
+		cfg := s.cfg.Load().Auth
+		if !cfg.Enabled {
 			next.ServeHTTP(w, r)
 			return
+		}
+		for _, p := range cfg.ExemptPaths {
+			if p == r.URL.Path {
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
 		token := r.Header.Get("Authorization")
 		token = strings.TrimPrefix(token, "Bearer ")
@@ -444,6 +468,25 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	fmt.Fprint(w, `{"status":"ok"}`)
+}
+
+// handleReady reports liveness/draining and, when configured, whether at
+// least one backend is healthy.
+func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
+	if !s.healthy.Load() {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"status":"draining"}`)
+		return
+	}
+	if s.cfg.Load().Server.RequireHealthyBackend && !s.router.AnyHealthyBackend() {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"status":"no healthy backends"}`)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprint(w, `{"status":"ready"}`)
 }
 
 func (s *Server) handleLive(w http.ResponseWriter, _ *http.Request) {
@@ -483,85 +526,43 @@ func (s *Server) inferRequest(w http.ResponseWriter, r *http.Request) ([]byte, b
 	return raw, meta, true
 }
 
-// inferHandler is the shared logic for chat/completions and completions.
-func (s *Server) inferHandler(endpoint string) http.HandlerFunc {
+// inferEndpoint describes one inference route for the shared handler path.
+type inferEndpoint struct {
+	path   string // upstream path, passed to the router
+	stream bool   // whether SSE streaming is supported
+}
+
+// handleInference is the single handler path for chat/completions,
+// completions, and embeddings. Cache lookup happens before rate limiting for
+// every endpoint; outcomes are recorded through one observer.
+func (s *Server) handleInference(ep inferEndpoint) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		raw, meta, ok := s.inferRequest(w, r)
 		if !ok {
 			return
 		}
+		if !ep.stream {
+			meta.Stream = false
+		}
+		rt := s.routeForModel(meta.Model)
 
-		// Cache lookup.
+		// Cache lookup before rate limiting: cache hits are free.
 		if !meta.Stream {
-			if rt := s.routeForModel(meta.Model); rt != nil {
-				if cached, hit := s.tryCacheGet(rt, meta.Model, raw); hit {
-					s.writeCached(w, cached)
-					return
-				}
-			}
-		}
-
-		// Rate limiting.
-		if !s.applyRateLimit(w, r, meta.Model) {
-			return
-		}
-
-		header := r.Header.Clone()
-		if meta.Stream {
-			s.streamInfer(w, r, endpoint, meta.Model, raw, header)
-			return
-		}
-		s.syncInfer(w, r, endpoint, meta.Model, raw, header)
-	}
-}
-
-func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
-	s.inferHandler("/chat/completions")(w, r)
-}
-
-func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
-	s.inferHandler("/completions")(w, r)
-}
-
-func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
-	raw, meta, ok := s.inferRequest(w, r)
-	if !ok {
-		return
-	}
-	if !s.applyRateLimit(w, r, meta.Model) {
-		return
-	}
-	if rt := s.routeForModel(meta.Model); rt != nil {
-		if cached, hit := s.tryCacheGet(rt, meta.Model, raw); hit {
-			s.writeCached(w, cached)
-			return
-		}
-	}
-	out, err := s.router.Execute(r.Context(), meta.Model, "/embeddings", raw, r.Header.Clone())
-	if err != nil {
-		if out != nil {
-			s.metrics.Counter(fmt.Sprintf("router_upstream_status_total{code=%d}", out.StatusCode), 1)
-			if out.StatusCode >= 400 {
-				s.writeUpstreamError(w, out.StatusCode, out.FinalError, out.Result)
+			if cached, hit := s.tryCacheGet(rt, meta.Model, ep.path, raw); hit {
+				s.writeCached(w, cached)
 				return
 			}
 		}
-		s.metrics.Counter("router_errors_total", 1)
-		http.Error(w, `{"error":{"message":"upstream unavailable","type":"upstream_error"}}`, http.StatusBadGateway)
-		return
+		if !s.applyRateLimit(w, r, meta.Model) {
+			return
+		}
+		header := r.Header.Clone()
+		if meta.Stream {
+			s.streamInfer(w, r, ep.path, meta.Model, raw, header)
+			return
+		}
+		s.syncInfer(w, r, ep.path, meta.Model, raw, header)
 	}
-	s.metrics.Counter(fmt.Sprintf("router_upstream_status_total{code=%d}", out.Result.StatusCode), 1)
-	if rt := s.routeForModel(meta.Model); rt != nil {
-		s.storeCache(rt, meta.Model, raw, out.Result)
-	}
-	h := w.Header()
-	h.Set("Content-Type", "application/json")
-	h.Set("X-Backend", out.Backend)
-	if rt := s.routeForModel(meta.Model); rt != nil {
-		h.Set("X-Route-Name", rt.Name())
-	}
-	w.WriteHeader(out.Result.StatusCode)
-	_, _ = w.Write(out.Result.Body)
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -704,13 +705,13 @@ func (s *Server) cacheFor(rt *router.RouteInfo) *cache.Cache {
 }
 
 // tryCacheGet looks up the cache key for a request.
-func (s *Server) tryCacheGet(rt *router.RouteInfo, model string, raw []byte) (*cache.Item, bool) {
+func (s *Server) tryCacheGet(rt *router.RouteInfo, model, endpoint string, raw []byte) (*cache.Item, bool) {
 	c := s.cacheFor(rt)
 	if c == nil {
 		return nil, false
 	}
 	crule := rt.Cfg().Cache
-	key := s.cacheKey(model, raw, cacheMatchBody(crule))
+	key := s.cacheKey(model, endpoint, raw, cacheMatchBody(crule))
 	it, ok := c.Get(key)
 	if ok {
 		s.metrics.Counter("router_cache_hits_total", 1)
@@ -727,9 +728,9 @@ func cacheMatchBody(crule *config.CacheRule) bool {
 	return *crule.MatchBody
 }
 
-func (s *Server) cacheKey(model string, raw []byte, matchBody bool) string {
+func (s *Server) cacheKey(model, endpoint string, raw []byte, matchBody bool) string {
 	h := sha256.New()
-	io.WriteString(h, model+"\x00")
+	io.WriteString(h, model+"\x00"+endpoint+"\x00")
 	if matchBody {
 		h.Write(raw)
 	}
@@ -737,7 +738,7 @@ func (s *Server) cacheKey(model string, raw []byte, matchBody bool) string {
 }
 
 // storeCache puts a successful non-streaming response into the cache.
-func (s *Server) storeCache(rt *router.RouteInfo, model string, raw []byte, res *provider.Result) {
+func (s *Server) storeCache(rt *router.RouteInfo, model, endpoint string, raw []byte, res *provider.Result) {
 	if rt == nil || rt.Cfg().Cache == nil {
 		return
 	}
@@ -749,7 +750,7 @@ func (s *Server) storeCache(rt *router.RouteInfo, model string, raw []byte, res 
 		return
 	}
 	crule := rt.Cfg().Cache
-	key := s.cacheKey(model, raw, cacheMatchBody(crule))
+	key := s.cacheKey(model, endpoint, raw, cacheMatchBody(crule))
 	c.Set(key, res.Body, res.StatusCode, res.Header, crule.TTL)
 }
 
@@ -770,33 +771,47 @@ func (s *Server) writeCached(w http.ResponseWriter, it *cache.Item) {
 	_, _ = w.Write(it.Body)
 }
 
+// recordOutcome is the single outcome observer: it counts upstream statuses
+// and errors consistently across sync, stream, and cached paths.
+func (s *Server) recordOutcome(status int) {
+	if status > 0 {
+		s.metrics.Counter(fmt.Sprintf("router_upstream_status_total{code=%d}", status), 1)
+	}
+	if status >= 400 {
+		s.metrics.Counter("router_errors_total", 1)
+	}
+}
+
+func (s *Server) recordError() {
+	s.metrics.Counter("router_errors_total", 1)
+}
+
 // syncInfer executes a non-streaming routed request.
 func (s *Server) syncInfer(w http.ResponseWriter, r *http.Request, endpoint, model string, raw []byte, header http.Header) {
 	out, err := s.router.Execute(r.Context(), model, endpoint, raw, header)
 	if err != nil {
 		if out != nil && out.StatusCode >= 400 && out.Result != nil {
+			s.recordOutcome(out.Result.StatusCode)
 			s.writeUpstreamError(w, out.StatusCode, out.FinalError, out.Result)
 			return
 		}
-		s.metrics.Counter("router_errors_total", 1)
+		s.recordError()
 		s.writeUpstreamError(w, http.StatusBadGateway, err, nil)
 		return
 	}
-	// Record upstream status.
-	s.metrics.Counter(fmt.Sprintf("router_upstream_status_total{code=%d}", out.Result.StatusCode), 1)
-	// Cache store.
+	s.recordOutcome(out.Result.StatusCode)
 	if rt := s.routeForModel(model); rt != nil && !out.FromCache {
-		s.storeCache(rt, model, raw, out.Result)
+		s.storeCache(rt, model, endpoint, raw, out.Result)
 	}
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
 	h.Set("X-Backend", out.Backend)
-	h.Set("X-Route-Name", func() string {
-		if rt := s.routeForModel(model); rt != nil {
-			return rt.Cfg().Name
-		}
-		return ""
-	}())
+	if loc := out.Result.Header.Get("Location"); loc != "" {
+		h.Set("Location", loc)
+	}
+	if rt := s.routeForModel(model); rt != nil {
+		h.Set("X-Route-Name", rt.Cfg().Name)
+	}
 	w.WriteHeader(out.Result.StatusCode)
 	_, _ = w.Write(out.Result.Body)
 }
@@ -842,18 +857,22 @@ func (s *Server) writeStreamError(w http.ResponseWriter, code int, err error) {
 func (s *Server) streamInfer(w http.ResponseWriter, r *http.Request, endpoint, model string, raw []byte, header http.Header) {
 	out, err := s.router.Stream(r.Context(), model, endpoint, raw, header)
 	if err != nil || (out != nil && out.Error != nil) {
-		s.metrics.Counter("router_errors_total", 1)
-		if out != nil {
-			s.metrics.Counter(fmt.Sprintf("router_upstream_status_total{code=%d}", out.Status), 1)
-			if out.Status >= 400 {
-				s.writeStreamError(w, out.Status, out.Error)
-				return
+		if out != nil && out.Status >= 400 {
+			s.recordOutcome(out.Status)
+		} else {
+			if out != nil {
+				s.recordOutcome(out.Status)
 			}
+			s.recordError()
 		}
-		http.Error(w, `{"error":{"message":"upstream unavailable","type":"upstream_error"}}`, http.StatusBadGateway)
+		if out != nil && out.Status >= 400 {
+			s.writeStreamError(w, out.Status, out.Error)
+			return
+		}
+		s.writeUpstreamError(w, http.StatusBadGateway, err, nil)
 		return
 	}
-	s.metrics.Counter(fmt.Sprintf("router_upstream_status_total{code=%d}", out.Status), 1)
+	s.recordOutcome(out.Status)
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")

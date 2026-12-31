@@ -1,10 +1,11 @@
 # Inference Router
 
 A production-grade LLM inference router in Go (stdlib + `gopkg.in/yaml.v3`).
-It sits between your applications and one or more LLM backends (OpenAI-compatible
-and Anthropic), providing intelligent routing, automatic failover, circuit
-breaking, rate limiting, caching, streaming passthrough, backend health
-checks, and Prometheus metrics.
+It sits between your applications and one or more OpenAI-compatible LLM
+backends (with partial Anthropic header shaping — see Known limitations),
+providing intelligent routing, automatic failover, circuit breaking, rate
+limiting, caching, streaming passthrough, backend health checks, and
+Prometheus metrics.
 
 **Design brief: high depth, small width.** Every subsystem is a focused package
 with real production semantics — no kitchen-sink features half-implemented.
@@ -66,9 +67,15 @@ curl http://localhost:8080/v1/chat/completions \
 | `POST /v1/completions` | Completions (sync + SSE streaming) |
 | `POST /v1/embeddings` | Embeddings (sync) |
 | `GET  /v1/models` | List of configured models |
-| `GET  /healthz` | Readiness (down while draining) |
+| `GET  /healthz` | Health (down while draining) |
+| `GET  /readyz` | Readiness (draining, or no healthy backends when `server.require_healthy_backend`) |
 | `GET  /livez` | Liveness |
 | `GET  /metrics` | Prometheus text exposition |
+
+All three inference routes share one handler path: exact-match cache lookup
+happens before rate limiting (cache hits consume no limiter tokens and are
+never rate-limited), then limits are applied, then the request is routed.
+Cached responses only exist for non-streaming 2xx upstream responses.
 
 Optional auth: static bearer keys (constant-time compare). `X-Tenant-ID`,
 `X-Request-Id` (generated if absent and echoed in response + logs), and OpenAI
@@ -90,17 +97,28 @@ org/project headers pass through to upstreams. Successful responses carry
    Open breakers are moved to the tail; half-open states admit a bounded number
    of probes. Backends with EWMA latency above `slow_latency` are softly
    deprioritised.
-4. **Health checks.** Backends with a `health_path` are probed periodically
-   (GET `base_url + health_path`, every 5s); unhealthy backends are skipped by
-   `pickBackend` until they recover.
+4. **Health checks.** Backends with health checks enabled are probed
+   concurrently every 5s (`GET base_url + health_path`, with auth headers and
+   the backend's own `health_timeout`); unhealthy backends are skipped by
+   `pickBackend` until they recover. `health_check: off` disables probing so
+   the backend stays eligible regardless of any path response.
 5. **Attempts.** The router tries up to `retry.max_attempts` times. A 2xx/3xx
-   stops immediately. A retryable status (429, 5xx, timeout, or a custom
-   `retry_statuses` entry) triggers failover to the next candidate with
+   stops immediately (3xx responses, including `Location`, are passed through
+   unchanged without counting as a backend failure; the upstream client does
+   not follow redirects itself). A retryable status (429, 5xx, 408, 504, or a
+   custom `retry_statuses` entry) triggers failover to the next candidate with
    exponential backoff + jitter, honoring `Retry-After` (capped at
    `retry.max_backoff`). Transport timeouts are only retried when
-   `retry_on_timeout` is set; after any failed attempt the backend is parked
-   for `retry.backend_cooldown` so it is not tried again immediately.
-6. **Model rewrite.** A route can rewrite the requested model via
+   `retry_on_timeout` is set.
+6. **Breaker outcome rules.** Only backend-attributable outcomes feed the
+   breaker and park the backend: transport errors (excluding caller
+   cancellation), 429, 408, 504, 5xx, and configured `retry_statuses`. Client
+   errors such as 400/404/422 and 3xx redirects are passed through without
+   touching breaker or cooldown state. If the caller cancels or disconnects,
+   the outcome is ignored entirely. Circuit breaker state is updated on
+   success (2xx) and attributable failures; redirects and client errors are
+   neutral.
+7. **Model rewrite.** A route can rewrite the requested model via
    `route.model_rewrite`; each backend can additionally rewrite via a
    `model_map` and/or a `model_prefix` before forwarding.
 
@@ -130,8 +148,14 @@ hung connection or a 500.
   bucket count with idle eviction janitor (restarted on every reload).
 - **Failover**: backend granularity; per-attempt selection re-checks breaker,
   cooldown, and health state; the failed backend rotates to the tail.
-- **Backend health checks**: periodic `health_path` polling with a bounded
-  timeout; results gate candidate selection.
+- **Backend health checks**: concurrent `health_path` polling with per-backend
+  `health_timeout` and auth headers; results gate candidate selection.
+  `health_check: off` disables probes. Common real-world paths:
+  - llama.cpp: `health_path: /health`
+  - vLLM: `health_path: /health`
+  - Ollama: `health_path: /api/tags`
+  - Anthropic API: no `/healthz`; leave `health_check: off` unless your proxy
+    exposes a health route.
 
 ---
 
@@ -219,18 +243,55 @@ See [`config.example.yaml`](config.example.yaml) for all options. Highlights:
 - Backend `timeout` bounds non-streaming calls (streaming is bounded by the
   caller's context, so long streams are never cut off)
 - Route `model_rewrite` and per-backend `model_map`/`model_prefix`
-- Backend `health_path` enables periodic liveness polling
+- Backend `health_path` enables periodic liveness polling; `health_check: on|off`
+  explicitly enables/disables probes and `health_timeout` bounds each probe
+  (default 5s)
+- `server.require_healthy_backend: true` makes `/readyz` return 503 when all
+  backends are unhealthy; `/healthz` and `/readyz` also return 503 while draining
+- Backend `capacity` limits concurrent requests and streams; a stream holds its
+  slot until the response body is closed
 
 ### Hot reload
 
 The config is watched via a poller (disable with `-reload 0`). On change (valid
-parse), routing, rate-limit rules, and cache sizing are swapped atomically;
-circuit-breaker state for surviving backends is preserved, and the rate
-limiter's eviction janitor is retired and restarted. Parse errors keep the
-previous config live and are logged. `SIGTERM`/`SIGINT` trigger graceful
-shutdown (drains in-flight requests up to `server.shutdown_timeout`).
+parse), routing, rate-limit rules, cache sizing, and auth config are swapped
+atomically. Auth is read per request, so key rotation, enable/disable, and
+exempt-path changes take effect immediately on reload. Circuit-breaker state
+for surviving backends is preserved, and the rate limiter's eviction janitor is
+retired and restarted. Parse errors keep the previous config live and are
+logged. `SIGTERM`/`SIGINT` trigger graceful shutdown (drains in-flight requests
+up to `server.shutdown_timeout`).
 
 ---
+
+## Known limitations
+
+This project is deliberately small and single-binary; the following are known
+gaps at the current commit, not hidden behaviour:
+
+- **Anthropic support is partial.** `protocol: anthropic` shapes headers
+  (`x-api-key` + `anthropic-version`) and can be used against an
+  Anthropic-compatible proxy, but request/response bodies and SSE frames are
+  still OpenAI-shaped. A full Anthropic Messages adapter (system prompt move,
+  `max_tokens`, stop sequences, content-block mapping) is not implemented yet.
+- **Hot reload is not fully surgical.** Routing, breakers (for surviving
+  backends), limiter rules, cache, and auth are rebuilt on reload; cached
+  entries and rate-limit bucket state do not currently survive a reload. Auth
+  key rotation itself does take effect immediately.
+- **Single-replica state.** Rate limits, budgets, and caches are in-process.
+  Running multiple replicas multiplies effective limits and does not share
+  cache entries.
+- **Token-aware limits and budgets are not implemented.** Rate limits count
+  requests per second, not tokens or dollars.
+- **No semantic cache, request coalescing, or shared Redis/Postgres stores.**
+- **Health checks default to `/healthz`.** Set `health_path` (or
+  `health_check: off`) for llama.cpp, vLLM, Ollama, Anthropic, or other
+  upstreams with different health endpoints.
+
+Corrections to earlier README claims: streaming relays now flush each frame
+(the response writer wrapper preserves `http.Flusher`); 3xx responses are
+passed through with `Location` and are not breaker failures; auth config is
+read per request; health checks are concurrent and have per-backend timeouts.
 
 ## Project layout
 
@@ -321,8 +382,10 @@ library.
 ```bash
 make build      # go build -o bin/inference_router
 make test       # go test -race ./...
+make ci         # gofmt check + vet + race tests + build
 make bench      # go test -bench . -benchmem -run '^$' ./...
-make vet        # go vet + gofmt
+make vet        # go vet ./...
+make fmt        # gofmt -w cmd internal
 make run        # go run with config.yaml
 ```
 

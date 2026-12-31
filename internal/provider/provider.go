@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"inference_router/internal/config"
@@ -46,16 +47,17 @@ type Stream struct {
 
 // Backend executes requests against one upstream. It is safe for concurrent use.
 type Backend struct {
-	name        string
-	baseURL     string
-	apiVersion  string
-	protocol    config.Protocol
-	staticKey   string
-	modelPrefix string
-	modelMap    []config.ModelMap
-	headers     map[string]string
-	timeout     time.Duration
-	healthPath  string
+	name          string
+	baseURL       string
+	apiVersion    string
+	protocol      config.Protocol
+	staticKey     string
+	modelPrefix   string
+	modelMap      []config.ModelMap
+	headers       map[string]string
+	timeout       time.Duration
+	healthPath    string
+	healthTimeout time.Duration
 
 	client *http.Client
 	sem    chan struct{}
@@ -63,18 +65,19 @@ type Backend struct {
 
 // Options bundles the per-backend settings derived from config.
 type Options struct {
-	Name        string
-	BaseURL     string
-	APIVersion  string
-	Protocol    config.Protocol
-	APIKey      string
-	ModelPrefix string
-	ModelMap    []config.ModelMap
-	Headers     map[string]string
-	Timeout     time.Duration
-	Capacity    int
-	HealthPath  string
-	Transport   *http.Transport
+	Name          string
+	BaseURL       string
+	APIVersion    string
+	Protocol      config.Protocol
+	APIKey        string
+	ModelPrefix   string
+	ModelMap      []config.ModelMap
+	Headers       map[string]string
+	Timeout       time.Duration
+	Capacity      int
+	HealthPath    string
+	HealthTimeout time.Duration
+	Transport     *http.Transport
 }
 
 // NewBackend builds a Backend from Options.
@@ -87,18 +90,26 @@ func NewBackend(opts Options) *Backend {
 		sem = make(chan struct{}, opts.Capacity)
 	}
 	return &Backend{
-		name:        opts.Name,
-		baseURL:     strings.TrimRight(opts.BaseURL, "/"),
-		apiVersion:  strings.Trim(opts.APIVersion, "/"),
-		protocol:    opts.Protocol,
-		staticKey:   opts.APIKey,
-		modelPrefix: opts.ModelPrefix,
-		modelMap:    opts.ModelMap,
-		headers:     opts.Headers,
-		timeout:     opts.Timeout,
-		healthPath:  strings.Trim(opts.HealthPath, "/"),
-		client:      &http.Client{Transport: opts.Transport},
-		sem:         sem,
+		name:          opts.Name,
+		baseURL:       strings.TrimRight(opts.BaseURL, "/"),
+		apiVersion:    strings.Trim(opts.APIVersion, "/"),
+		protocol:      opts.Protocol,
+		staticKey:     opts.APIKey,
+		modelPrefix:   opts.ModelPrefix,
+		modelMap:      opts.ModelMap,
+		headers:       opts.Headers,
+		timeout:       opts.Timeout,
+		healthPath:    strings.Trim(opts.HealthPath, "/"),
+		healthTimeout: opts.HealthTimeout,
+		client: &http.Client{
+			Transport: opts.Transport,
+			// Pass 3xx responses through to the router/caller instead of
+			// following upstream redirects internally.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		sem: sem,
 	}
 }
 
@@ -142,21 +153,28 @@ func (b *Backend) release() {
 
 // doSend builds and executes a request, applying shaping. streaming controls
 // whether the response body is read into memory or returned as a stream.
+// Capacity slots are acquired/released by Do and Stream around the lifetime of
+// the response body.
 func (b *Backend) doSend(ctx context.Context, endpoint string, body []byte, header http.Header, streaming bool) (*http.Response, error) {
-	if err := b.acquire(ctx); err != nil {
-		return nil, err
-	}
-	defer b.release()
-
 	req, err := b.buildRequest(ctx, endpoint, body, header, streaming)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := b.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	return resp, nil
+	return b.client.Do(req)
+}
+
+// releaseOnClose wraps a stream body so its backend capacity slot is returned
+// exactly once when the body is closed.
+type releaseOnClose struct {
+	io.ReadCloser
+	release func()
+	once    sync.Once
+}
+
+func (r *releaseOnClose) Close() error {
+	err := r.ReadCloser.Close()
+	r.once.Do(r.release)
+	return err
 }
 
 // buildRequest constructs the upstream HTTP request with protocol shaping.
@@ -321,6 +339,10 @@ func (b *Backend) Do(ctx context.Context, endpoint string, body []byte, header h
 		ctx, cancel = context.WithTimeout(ctx, b.timeout)
 		defer cancel()
 	}
+	if err := b.acquire(ctx); err != nil {
+		return nil, err
+	}
+	defer b.release()
 	resp, err := b.doSend(ctx, endpoint, body, header, false)
 	if err != nil {
 		return nil, err
@@ -346,11 +368,20 @@ func (b *Backend) Do(ctx context.Context, endpoint string, body []byte, header h
 // reading the body. The caller must close Body and drain it on cancellation.
 func (b *Backend) Stream(ctx context.Context, endpoint string, body []byte, header http.Header) (*Stream, error) {
 	start := time.Now()
-	resp, err := b.doSend(ctx, endpoint, body, header, true)
-	if err != nil {
+	if err := b.acquire(ctx); err != nil {
 		return nil, err
 	}
-	return &Stream{StatusCode: resp.StatusCode, Header: resp.Header, Body: resp.Body, Latency: time.Since(start)}, nil
+	resp, err := b.doSend(ctx, endpoint, body, header, true)
+	if err != nil {
+		b.release()
+		return nil, err
+	}
+	return &Stream{
+		StatusCode: resp.StatusCode,
+		Header:     resp.Header,
+		Body:       &releaseOnClose{ReadCloser: resp.Body, release: b.release},
+		Latency:    time.Since(start),
+	}, nil
 }
 
 // HealthCheck performs a GET against baseURL + health_path and reports
@@ -359,10 +390,37 @@ func (b *Backend) HealthCheck(ctx context.Context) error {
 	if b.healthPath == "" {
 		return nil
 	}
+	if b.healthTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, b.healthTimeout)
+		defer cancel()
+	}
 	u := b.baseURL + "/" + b.healthPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return err
+	}
+	// Static backend headers and auth apply to health probes too. Caller
+	// credentials are never forwarded on background probes.
+	for k, v := range b.headers {
+		req.Header.Set(k, v)
+	}
+	switch b.protocol {
+	case config.ProtocolAnthropic:
+		if req.Header.Get("x-api-key") == "" && b.staticKey != "" {
+			req.Header.Set("x-api-key", b.staticKey)
+		}
+		if req.Header.Get("anthropic-version") == "" {
+			ver := b.apiVersion
+			if ver == "" {
+				ver = "2023-06-01"
+			}
+			req.Header.Set("anthropic-version", ver)
+		}
+	default:
+		if req.Header.Get("Authorization") == "" && b.staticKey != "" {
+			req.Header.Set("Authorization", "Bearer "+b.staticKey)
+		}
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {

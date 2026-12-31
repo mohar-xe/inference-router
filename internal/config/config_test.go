@@ -176,6 +176,47 @@ routes:
 	}
 }
 
+func TestHealthCheckConfig(t *testing.T) {
+	yaml := `
+backends:
+  - name: local
+    base_url: http://localhost:8000
+    health_check: off
+  - name: defaulted
+    base_url: http://localhost:8001
+routes:
+  - name: r
+    backends: [local, defaulted]
+`
+	cfg, err := Parse([]byte(yaml))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.Backends[0].HealthCheck != "off" {
+		t.Fatalf("health_check = %q, want off", cfg.Backends[0].HealthCheck)
+	}
+	if cfg.Backends[1].HealthCheck != "on" || cfg.Backends[1].HealthPath != "/healthz" {
+		t.Fatalf("defaults not applied: check=%q path=%q", cfg.Backends[1].HealthCheck, cfg.Backends[1].HealthPath)
+	}
+	if cfg.Backends[0].HealthTimeout != 5*time.Second {
+		t.Fatalf("health_timeout default = %v", cfg.Backends[0].HealthTimeout)
+	}
+
+	bad := `
+backends:
+  - name: local
+    base_url: http://localhost:8000
+    health_check: maybe
+    health_timeout: -1s
+routes:
+  - name: r
+    backends: [local]
+`
+	if _, err := Parse([]byte(bad)); err == nil {
+		t.Fatal("expected validation error for invalid health_check / health_timeout")
+	}
+}
+
 func TestWatchDetectsChange(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/config.yaml"

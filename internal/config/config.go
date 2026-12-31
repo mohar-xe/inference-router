@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +38,10 @@ type Server struct {
 	ReadHeaderTimeout time.Duration `yaml:"read_header_timeout"`
 	IdleTimeout       time.Duration `yaml:"idle_timeout"`
 	MaxBodyBytes      int64         `yaml:"max_body_bytes"`
+	// RequireHealthyBackend makes /readyz return 503 when every backend is
+	// unhealthy (or disabled). Off by default so single-backend setups without
+	// health checks stay ready.
+	RequireHealthyBackend bool `yaml:"require_healthy_backend"`
 }
 
 // Logging configures structured log output.
@@ -115,7 +120,12 @@ type Backend struct {
 	Priority    int               `yaml:"priority"` // lower = preferred; only used by priority strategy
 	Capacity    int               `yaml:"capacity"` // max concurrent in-flight; 0 = unlimited
 	HealthPath  string            `yaml:"health_path"`
-	Disabled    bool              `yaml:"disabled"`
+	// HealthCheck explicitly enables or disables periodic probing: on | off.
+	// When off, health_path is ignored and the backend stays eligible.
+	HealthCheck string `yaml:"health_check"`
+	// HealthTimeout bounds each individual health probe (default 5s).
+	HealthTimeout time.Duration `yaml:"health_timeout"`
+	Disabled      bool          `yaml:"disabled"`
 }
 
 // ModelMap maps a requested model name to an upstream model name.
@@ -322,8 +332,15 @@ func (c *Config) applyDefaults() {
 		if b.Protocol == "" {
 			b.Protocol = ProtocolOpenAI
 		}
-		if b.HealthPath == "" {
+		b.HealthCheck = strings.ToLower(strings.TrimSpace(b.HealthCheck))
+		if b.HealthCheck == "" {
+			b.HealthCheck = "on"
+		}
+		if b.HealthCheck != "off" && b.HealthPath == "" {
 			b.HealthPath = "/healthz"
+		}
+		if b.HealthTimeout == 0 {
+			b.HealthTimeout = 5 * time.Second
 		}
 		if b.Timeout == 0 {
 			b.Timeout = 120 * time.Second
@@ -380,6 +397,14 @@ func (c *Config) Validate() error {
 		}
 		if b.Weight < 0 {
 			errs = append(errs, fmt.Errorf("backend %q: weight cannot be negative", b.Name))
+		}
+		switch strings.ToLower(strings.TrimSpace(b.HealthCheck)) {
+		case "", "on", "off":
+		default:
+			errs = append(errs, fmt.Errorf("backend %q: health_check must be on or off", b.Name))
+		}
+		if b.HealthTimeout < 0 {
+			errs = append(errs, fmt.Errorf("backend %q: health_timeout cannot be negative", b.Name))
 		}
 	}
 	switch c.Logging.Level {

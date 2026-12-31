@@ -125,18 +125,19 @@ func New(cfg *config.Config, m *metrics.Registry) (*Router, error) {
 			})
 		}
 		client := provider.NewBackend(provider.Options{
-			Name:        bc.Name,
-			BaseURL:     bc.BaseURL,
-			APIVersion:  bc.APIVersion,
-			Protocol:    bc.Protocol,
-			APIKey:      bc.APIKey,
-			ModelPrefix: bc.ModelPrefix,
-			ModelMap:    bc.ModelMap,
-			Headers:     bc.Headers,
-			Timeout:     bc.Timeout,
-			Capacity:    bc.Capacity,
-			HealthPath:  bc.HealthPath,
-			Transport:   transport,
+			Name:          bc.Name,
+			BaseURL:       bc.BaseURL,
+			APIVersion:    bc.APIVersion,
+			Protocol:      bc.Protocol,
+			APIKey:        bc.APIKey,
+			ModelPrefix:   bc.ModelPrefix,
+			ModelMap:      bc.ModelMap,
+			Headers:       bc.Headers,
+			Timeout:       bc.Timeout,
+			Capacity:      bc.Capacity,
+			HealthPath:    effectiveHealthPath(bc),
+			HealthTimeout: bc.HealthTimeout,
+			Transport:     transport,
 		})
 		br := &backendRuntime{cfg: bc, client: client, breaker: brk}
 		br.healthy.Store(true)
@@ -205,18 +206,19 @@ func (r *Router) Reload(cfg *config.Config) error {
 			}
 		}
 		client := provider.NewBackend(provider.Options{
-			Name:        bc.Name,
-			BaseURL:     bc.BaseURL,
-			APIVersion:  bc.APIVersion,
-			Protocol:    bc.Protocol,
-			APIKey:      bc.APIKey,
-			ModelPrefix: bc.ModelPrefix,
-			ModelMap:    bc.ModelMap,
-			Headers:     bc.Headers,
-			Timeout:     bc.Timeout,
-			Capacity:    bc.Capacity,
-			HealthPath:  bc.HealthPath,
-			Transport:   transport,
+			Name:          bc.Name,
+			BaseURL:       bc.BaseURL,
+			APIVersion:    bc.APIVersion,
+			Protocol:      bc.Protocol,
+			APIKey:        bc.APIKey,
+			ModelPrefix:   bc.ModelPrefix,
+			ModelMap:      bc.ModelMap,
+			Headers:       bc.Headers,
+			Timeout:       bc.Timeout,
+			Capacity:      bc.Capacity,
+			HealthPath:    effectiveHealthPath(bc),
+			HealthTimeout: bc.HealthTimeout,
+			Transport:     transport,
 		})
 		br := &backendRuntime{cfg: bc, client: client, breaker: brk}
 		br.healthy.Store(true)
@@ -398,6 +400,22 @@ func retryableStatus(code int, p *policy) bool {
 	}
 }
 
+// backendAttributableStatus reports whether an upstream status indicates a
+// backend fault that should feed the circuit breaker and park the backend.
+// Client errors (400/404/422/...) and redirects are not backend faults.
+func backendAttributableStatus(code int, p *policy) bool {
+	switch {
+	case code == http.StatusRequestTimeout || code == http.StatusTooManyRequests:
+		return true
+	case code == http.StatusGatewayTimeout:
+		return true
+	case code >= 500 && code <= 599:
+		return true
+	default:
+		return p.extraRetry[code]
+	}
+}
+
 // retryableErr reports whether a transport error should be retried on
 // another backend. Timeouts are only retried when retry_on_timeout is set;
 // other transport errors are always retryable.
@@ -457,8 +475,10 @@ func (r *Router) Execute(ctx context.Context, model, endpoint string, body []byt
 				StatusCode: out.StatusCode,
 			}, nil
 		}
-		if r.metrics != nil {
-			r.metrics.Counter("router_retries_total", 1)
+		if ctx.Err() != nil {
+			// Caller cancellation / deadline: not a backend fault, do not
+			// feed the breaker, park, or retry.
+			return nil, ctx.Err()
 		}
 		br.park(p.cooldown)
 		if out != nil {
@@ -480,8 +500,11 @@ func (r *Router) Execute(ctx context.Context, model, endpoint string, body []byt
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
+			if r.metrics != nil {
+				r.metrics.Counter("router_retries_total", 1)
+			}
+			r.rotate(cands, br)
 		}
-		r.rotate(cands, br)
 	}
 	if lastErr == nil {
 		lastErr = errors.New("request failed after all attempts")
@@ -543,6 +566,10 @@ func (r *Router) tryOne(ctx context.Context, br *backendRuntime, endpoint string
 	res, err := br.client.Do(ctx, endpoint, body, header, r.policy.maxBodyBytes)
 	lat := time.Since(start)
 	if err != nil {
+		if ctx.Err() != nil {
+			// Caller went away: ignore for breaker and cooldown state.
+			return nil, false, err
+		}
 		if br.breaker != nil {
 			br.breaker.Failure()
 		}
@@ -551,15 +578,21 @@ func (r *Router) tryOne(ctx context.Context, br *backendRuntime, endpoint string
 		}
 		return nil, retryableErr(err, r.policy), err
 	}
-	success := res.StatusCode >= 200 && res.StatusCode < 300
-	if success {
+	if res.StatusCode >= 200 && res.StatusCode < 300 {
 		if br.breaker != nil {
 			br.breaker.Success(lat)
 		}
 		return res, false, nil
 	}
-	if br.breaker != nil {
-		br.breaker.Failure()
+	if res.StatusCode >= 300 && res.StatusCode < 400 {
+		// Redirects are a valid non-retryable upstream answer, not a backend
+		// failure; pass them through to the caller.
+		return res, false, nil
+	}
+	if backendAttributableStatus(res.StatusCode, r.policy) {
+		if br.breaker != nil {
+			br.breaker.Failure()
+		}
 	}
 	return res, retryableStatus(res.StatusCode, r.policy), nil
 }
@@ -605,11 +638,14 @@ func (r *Router) Stream(ctx context.Context, model, endpoint string, body []byte
 		}
 		stream, err := br.client.Stream(ctx, endpoint, body, header)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if br.breaker != nil {
 				br.breaker.Failure()
 			}
 			if r.metrics != nil {
-				r.metrics.Counter("router_retries_total", 1)
+				r.metrics.Counter("router_backend_errors_total", 1)
 			}
 			br.park(r.policy.cooldown)
 			if retryableErr(err, r.policy) && attempt < r.policy.retryMax-1 {
@@ -618,6 +654,9 @@ func (r *Router) Stream(ctx context.Context, model, endpoint string, body []byte
 				case <-time.After(wait):
 				case <-ctx.Done():
 					return nil, ctx.Err()
+				}
+				if r.metrics != nil {
+					r.metrics.Counter("router_retries_total", 1)
 				}
 				r.rotate(cands, br)
 				continue
@@ -630,23 +669,29 @@ func (r *Router) Stream(ctx context.Context, model, endpoint string, body []byte
 			}
 			return &StreamOutcome{Backend: br.cfg.Name, Protocol: br.cfg.Protocol, Stream: stream, Attempts: attempt + 1, Status: stream.StatusCode}, nil
 		}
-		// Non-2xx stream open (e.g. 429/503 before body). Surface the error
-		// body, then retry if the status is retryable.
+		// Non-2xx/3xx stream open (e.g. 429/503 before body). Surface the
+		// error body, then retry if the status is retryable.
 		eb, _ := readSmall(stream.Body)
 		stream.Body.Close()
-		if br.breaker != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		attributable := backendAttributableStatus(stream.StatusCode, r.policy)
+		if attributable && br.breaker != nil {
 			br.breaker.Failure()
 		}
-		if r.metrics != nil {
-			r.metrics.Counter("router_retries_total", 1)
+		if attributable {
+			br.park(r.policy.cooldown)
 		}
-		br.park(r.policy.cooldown)
 		if retryableStatus(stream.StatusCode, r.policy) && attempt < r.policy.retryMax-1 {
 			wait := r.attemptWait(attempt, &provider.Result{Header: stream.Header})
 			select {
 			case <-time.After(wait):
 			case <-ctx.Done():
 				return nil, ctx.Err()
+			}
+			if r.metrics != nil {
+				r.metrics.Counter("router_retries_total", 1)
 			}
 			r.rotate(cands, br)
 			continue
@@ -694,9 +739,19 @@ func applyRouteRewrite(rc config.Route, body []byte) ([]byte, error) {
 	return out, nil
 }
 
-// CheckHealth probes every backend that has a health_path configured and
-// updates its healthy flag. Backends without a health_path stay healthy.
-// It never blocks longer than ctx allows.
+// effectiveHealthPath returns the health path to probe, or "" when checks are
+// explicitly disabled (health_check: off).
+func effectiveHealthPath(bc config.Backend) string {
+	if strings.EqualFold(strings.TrimSpace(bc.HealthCheck), "off") {
+		return ""
+	}
+	return bc.HealthPath
+}
+
+// CheckHealth probes every enabled backend concurrently, each bounded by its
+// own health_timeout (applied in the provider), and updates healthy flags.
+// Backends with checking disabled stay healthy. It never blocks longer than
+// ctx allows.
 func (r *Router) CheckHealth(ctx context.Context) {
 	r.mu.RLock()
 	backends := make([]*backendRuntime, 0, len(r.backends))
@@ -704,17 +759,40 @@ func (r *Router) CheckHealth(ctx context.Context) {
 		backends = append(backends, br)
 	}
 	r.mu.RUnlock()
+
+	var wg sync.WaitGroup
 	for _, br := range backends {
-		if br.cfg.HealthPath == "" {
+		if effectiveHealthPath(br.cfg) == "" {
 			br.healthy.Store(true)
 			continue
 		}
-		if err := br.client.HealthCheck(ctx); err != nil {
-			br.healthy.Store(false)
-		} else {
-			br.healthy.Store(true)
+		wg.Add(1)
+		go func(br *backendRuntime) {
+			defer wg.Done()
+			if err := br.client.HealthCheck(ctx); err != nil {
+				br.healthy.Store(false)
+			} else {
+				br.healthy.Store(true)
+			}
+		}(br)
+	}
+	wg.Wait()
+}
+
+// AnyHealthyBackend reports whether at least one enabled backend is currently
+// marked healthy. Used by /readyz when require_healthy_backend is enabled.
+func (r *Router) AnyHealthyBackend() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, br := range r.backends {
+		if br.cfg.Disabled {
+			continue
+		}
+		if br.healthy.Load() {
+			return true
 		}
 	}
+	return false
 }
 
 func truncate(b []byte, n int) string {

@@ -131,6 +131,28 @@ func TestBreakerTripsAndRecovers(t *testing.T) {
 	}
 }
 
+// TestBreakerLatencyUpdates verifies NewBreaker initialises the EWMA so later
+// low-latency samples pull the estimate down instead of freezing at the first
+// sample.
+func TestBreakerLatencyUpdates(t *testing.T) {
+	clk := &fakeClock{}
+	brk := NewBreaker(Config{Window: time.Second})
+	brk.now = clk.Now
+	brk.latency.setClock(clk.Now)
+
+	brk.Success(time.Second)
+	if got := brk.Latency(); got != time.Second {
+		t.Fatalf("first sample latency = %v, want 1s", got)
+	}
+	for i := 0; i < 5; i++ {
+		clk.Advance(2 * time.Second)
+		brk.Success(10 * time.Millisecond)
+	}
+	if got := brk.Latency(); got >= 500*time.Millisecond {
+		t.Fatalf("EWMA did not adapt downward after low samples: %v", got)
+	}
+}
+
 func TestBreakerSlowRejects(t *testing.T) {
 	clk := &fakeClock{}
 	brk := NewBreaker(Config{
