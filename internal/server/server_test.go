@@ -58,6 +58,79 @@ func chatBody(model string) string {
 	return fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}]}`, model)
 }
 
+func TestServerReloadPreservesCache(t *testing.T) {
+	var hits atomic.Int64
+	s, ts := newTestServer(t, func(c *config.Config) {
+		c.Cache.Enabled = true
+		c.Cache.DefaultTTL = time.Minute
+		c.Cache.MaxSize = 10
+		c.Cache.MaxEntryBytes = 1 << 20
+		c.Routes[0].Cache = &config.CacheRule{TTL: time.Minute}
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"cmpl-%d"}`, hits.Load())
+	}))
+	body := chatBody("gpt-4")
+	post := func() (*http.Response, string) {
+		resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, string(b)
+	}
+	post()
+	next := *s.cfg.Load()
+	next.Logging.Level = "warn"
+	if err := s.Reload(&next); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	resp, got := post()
+	if resp.Header.Get("X-Cache") != "HIT" {
+		t.Fatalf("cache entry lost across reload: X-Cache=%q body=%s", resp.Header.Get("X-Cache"), got)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("expected 1 upstream hit after cached reload, got %d", hits.Load())
+	}
+}
+
+func TestServerReloadPreservesLimiter(t *testing.T) {
+	s, ts := newTestServer(t, func(c *config.Config) {
+		c.RateLimit.Enabled = true
+		c.RateLimit.RPS = 0.001
+		c.RateLimit.Burst = 1
+		c.RateLimit.Keys = []string{"ip"}
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"ok"}`)
+	}))
+	post := func() int {
+		resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(chatBody("gpt-4")))
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := post(); got != 200 {
+		t.Fatalf("first request = %d, want 200", got)
+	}
+	if got := post(); got != http.StatusTooManyRequests {
+		t.Fatalf("second request = %d, want 429", got)
+	}
+	next := *s.cfg.Load()
+	next.Logging.Level = "warn"
+	if err := s.Reload(&next); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if got := post(); got != http.StatusTooManyRequests {
+		t.Fatalf("bucket state lost across reload: got %d, want 429", got)
+	}
+}
+
 func TestServerChatCompletion(t *testing.T) {
 	_, ts := newTestServer(t, nil, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

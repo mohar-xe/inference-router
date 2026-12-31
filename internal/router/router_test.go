@@ -674,6 +674,96 @@ func TestNoModelFieldPassthrough(t *testing.T) {
 	}
 }
 
+// TestRouterReloadAppliesBreakerTuning verifies changed breaker tuning builds
+// new breakers for surviving backends while preserving health/cooldown and
+// replacing changed clients.
+func TestRouterReloadAppliesBreakerTuning(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	cfg := mustConfig(t)
+	cfg.Backends[0].BaseURL = srv.URL
+	cfg.Backends[0].Timeout = 10 * time.Second
+	cfg.Backends[1].Disabled = true
+	cfg.Breaker.MinSamples = 10
+	cfg.Breaker.FailureThreshold = 5
+	cfg.Retry.MaxAttempts = 1
+	r, err := New(cfg, metrics.NewRegistry())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	old := r.backends["mock-a"]
+	oldClient := old.client
+	// Simulate carried runtime state.
+	old.healthy.Store(false)
+	old.park(30 * time.Second)
+
+	cfg2 := *cfg
+	cfg2.Backends = append([]config.Backend(nil), cfg.Backends...)
+	cfg2.Backends[0].Timeout = 5 * time.Second
+	cfg2.Breaker.MinSamples = 2
+	cfg2.Breaker.FailureThreshold = 1
+	if err := r.Reload(&cfg2); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	got := r.backends["mock-a"]
+	if got.client == oldClient {
+		t.Fatal("changed backend config should replace the client")
+	}
+	if got.healthy.Load() {
+		t.Fatalf("healthy state not preserved: got %v", got.healthy.Load())
+	}
+	if !got.cooledDown() {
+		t.Fatal("cooldown state not preserved across reload")
+	}
+	if got.breaker == old.breaker {
+		t.Fatal("changed breaker tuning should build a new breaker")
+	}
+	// New tuning applies: MinSamples=2, FailureThreshold=1 trips quickly.
+	got.healthy.Store(true)
+	got.cooldownUntil.Store(0)
+	for i := 0; i < 3; i++ {
+		_, _ = r.Execute(context.Background(), "gpt-4", "/chat/completions", []byte(`{"model":"gpt-4"}`), nil)
+		if got.breaker.State() == resilience.StateOpen {
+			break
+		}
+	}
+	if got.breaker.State() != resilience.StateOpen {
+		t.Fatalf("new breaker tuning not applied: state=%v trips=%d", got.breaker.State(), got.breaker.Trips())
+	}
+}
+
+// TestRouterReloadPreservesRuntimeWhenUnchanged verifies an unchanged backend
+// and breaker config reuses the exact runtime/breaker/client.
+func TestRouterReloadPreservesRuntimeWhenUnchanged(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"id":"ok"}`)
+	}))
+	defer srv.Close()
+	cfg := mustConfig(t)
+	cfg.Backends[0].BaseURL = srv.URL
+	cfg.Backends[1].Disabled = true
+	cfg.Breaker.MinSamples = 1
+	cfg.Breaker.FailureThreshold = 1
+	r, err := New(cfg, metrics.NewRegistry())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	old := r.backends["mock-a"]
+	oldBrk := old.breaker
+	cfg2 := *cfg
+	cfg2.Retry.BackoffBase = 7 * time.Millisecond // unrelated section change
+	if err := r.Reload(&cfg2); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	got := r.backends["mock-a"]
+	if got != old || got.client != old.client || got.breaker != oldBrk {
+		t.Fatal("unchanged backend runtime was not reused across reload")
+	}
+}
+
 // TestRouterClientErrorsDoNotTripBreaker: 4xx client errors are not backend
 // faults and must not feed the breaker or park the backend.
 func TestRouterClientErrorsDoNotTripBreaker(t *testing.T) {
@@ -713,7 +803,7 @@ func TestRouterClientErrorsDoNotTripBreaker(t *testing.T) {
 // TestRouterCallerCancelDoesNotFeedBreaker: a client disconnect during a slow
 // call is not a backend failure.
 func TestRouterCallerCancelDoesNotFeedBreaker(t *testing.T) {
-	started := make(chan struct{})
+	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {

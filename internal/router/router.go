@@ -12,6 +12,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -101,149 +102,160 @@ type RouterLimiter interface {
 }
 
 // New compiles a config into a Router.
+func newBreakerFromConfig(bc config.Breaker) *resilience.Breaker {
+	if !bc.Enabled {
+		return nil
+	}
+	return resilience.NewBreaker(resilience.Config{
+		Window:           bc.Window,
+		FailureThreshold: bc.FailureThreshold,
+		FailureRate:      bc.FailureRate,
+		MinSamples:       bc.MinSamples,
+		Cooldown:         bc.Cooldown,
+		HalfOpenMax:      bc.HalfOpenMax,
+		SuccessThreshold: bc.SuccessThreshold,
+		SlowLatency:      bc.SlowLatency,
+	})
+}
+
+func newProviderClient(bc config.Backend) *provider.Backend {
+	return provider.NewBackend(provider.Options{
+		Name:          bc.Name,
+		BaseURL:       bc.BaseURL,
+		APIVersion:    bc.APIVersion,
+		Protocol:      bc.Protocol,
+		APIKey:        bc.APIKey,
+		ModelPrefix:   bc.ModelPrefix,
+		ModelMap:      bc.ModelMap,
+		Headers:       bc.Headers,
+		Timeout:       bc.Timeout,
+		Capacity:      bc.Capacity,
+		HealthPath:    effectiveHealthPath(bc),
+		HealthTimeout: bc.HealthTimeout,
+	})
+}
+
+func compileRoutes(cfg *config.Config, backends map[string]*backendRuntime) []*routeRuntime {
+	routes := make([]*routeRuntime, 0, len(cfg.Routes))
+	for i := range cfg.Routes {
+		rc := cfg.Routes[i]
+		rr := &routeRuntime{cfg: rc}
+		for _, bn := range rc.Backends {
+			if br, ok := backends[bn]; ok {
+				rr.backends = append(rr.backends, br)
+			}
+		}
+		routes = append(routes, rr)
+	}
+	return routes
+}
+
+// New compiles a config into a Router.
 func New(cfg *config.Config, m *metrics.Registry) (*Router, error) {
 	r := &Router{
 		cfg:      cfg,
 		metrics:  m,
 		backends: make(map[string]*backendRuntime, len(cfg.Backends)),
 	}
-	transport := provider.DefaultTransport()
-
 	for i := range cfg.Backends {
 		bc := cfg.Backends[i]
-		var brk *resilience.Breaker
-		if cfg.Breaker.Enabled {
-			brk = resilience.NewBreaker(resilience.Config{
-				Window:           cfg.Breaker.Window,
-				FailureThreshold: cfg.Breaker.FailureThreshold,
-				FailureRate:      cfg.Breaker.FailureRate,
-				MinSamples:       cfg.Breaker.MinSamples,
-				Cooldown:         cfg.Breaker.Cooldown,
-				HalfOpenMax:      cfg.Breaker.HalfOpenMax,
-				SuccessThreshold: cfg.Breaker.SuccessThreshold,
-				SlowLatency:      cfg.Breaker.SlowLatency,
-			})
+		br := &backendRuntime{
+			cfg:     bc,
+			client:  newProviderClient(bc),
+			breaker: newBreakerFromConfig(cfg.Breaker),
 		}
-		client := provider.NewBackend(provider.Options{
-			Name:          bc.Name,
-			BaseURL:       bc.BaseURL,
-			APIVersion:    bc.APIVersion,
-			Protocol:      bc.Protocol,
-			APIKey:        bc.APIKey,
-			ModelPrefix:   bc.ModelPrefix,
-			ModelMap:      bc.ModelMap,
-			Headers:       bc.Headers,
-			Timeout:       bc.Timeout,
-			Capacity:      bc.Capacity,
-			HealthPath:    effectiveHealthPath(bc),
-			HealthTimeout: bc.HealthTimeout,
-			Transport:     transport,
-		})
-		br := &backendRuntime{cfg: bc, client: client, breaker: brk}
 		br.healthy.Store(true)
 		r.backends[bc.Name] = br
 	}
-
-	rt := &policy{
-		retryMax:     cfg.Retry.MaxAttempts,
-		backoffBase:  cfg.Retry.BackoffBase,
-		maxBackoff:   cfg.Retry.MaxBackoff,
-		retryOnTo:    cfg.Retry.RetryOnTimeout,
-		cooldown:     cfg.Retry.BackendCooldown,
-		maxBodyBytes: cfg.Server.MaxBodyBytes,
-	}
-	rt.extraRetry = make(map[int]bool)
-	for _, s := range cfg.Retry.RetryStatuses {
-		rt.extraRetry[s] = true
-	}
-	r.policy = rt
-
-	for i := range cfg.Routes {
-		rc := cfg.Routes[i]
-		rr := &routeRuntime{cfg: rc}
-		for _, bn := range rc.Backends {
-			if br, ok := r.backends[bn]; ok {
-				rr.backends = append(rr.backends, br)
-			}
-		}
-		r.routes = append(r.routes, rr)
-	}
+	r.policy = compilePolicy(cfg)
+	r.routes = compileRoutes(cfg, r.backends)
 	return r, nil
 }
 
 // SetLimiter attaches a rate limiter for the router to use.
 func (r *Router) SetLimiter(l RouterLimiter) { r.limiter = l }
 
-// Reload atomically swaps the compiled routing view. The existing backend
-// runtime state (circuit breakers, connections) is preserved for backends
-// that still exist so a config reload does not reset circuit state.
+// Reload atomically swaps the compiled routing view surgically:
+//   - unchanged backend configs keep their runtime (connection pool, capacity
+//     slots, breaker, health/cooldown state) when breaker tuning is unchanged;
+//   - changed backends get a new client but carry healthy/cooldown state by
+//     name, and keep their breaker when breaker tuning is unchanged;
+//   - breakers are rebuilt with new tuning only when breaker config changed.
+//
+// Idle connections of replaced/removed clients are closed after the swap.
 func (r *Router) Reload(cfg *config.Config) error {
 	if cfg == nil {
 		return errors.New("nil config")
 	}
-	// Build new runtimes preserving existing breaker state where possible.
-	transport := provider.DefaultTransport()
+	r.mu.RLock()
+	oldCfg := r.cfg
+	oldBackends := make(map[string]*backendRuntime, len(r.backends))
+	for name, br := range r.backends {
+		oldBackends[name] = br
+	}
+	r.mu.RUnlock()
+
+	sameBreaker := oldCfg != nil && reflect.DeepEqual(oldCfg.Breaker, cfg.Breaker)
 	newBackends := make(map[string]*backendRuntime, len(cfg.Backends))
+	reusedClients := make(map[*provider.Backend]bool)
 	for i := range cfg.Backends {
 		bc := cfg.Backends[i]
-		old := r.backends[bc.Name]
+		old := oldBackends[bc.Name]
+		sameBackend := old != nil && reflect.DeepEqual(old.cfg, bc)
+		breakerEnabledMatches := old != nil && (old.breaker != nil) == cfg.Breaker.Enabled
+
+		if sameBackend && sameBreaker && breakerEnabledMatches {
+			newBackends[bc.Name] = old
+			reusedClients[old.client] = true
+			continue
+		}
+
+		var client *provider.Backend
+		if sameBackend && old.client != nil {
+			client = old.client
+			reusedClients[client] = true
+		} else {
+			client = newProviderClient(bc)
+		}
 
 		var brk *resilience.Breaker
 		if cfg.Breaker.Enabled {
-			if old != nil && old.breaker != nil {
-				brk = old.breaker // preserve breaker state across reload
+			if old != nil && old.breaker != nil && sameBreaker {
+				brk = old.breaker // tuning unchanged: preserve breaker state
 			} else {
-				brk = resilience.NewBreaker(resilience.Config{
-					Window:           cfg.Breaker.Window,
-					FailureThreshold: cfg.Breaker.FailureThreshold,
-					FailureRate:      cfg.Breaker.FailureRate,
-					MinSamples:       cfg.Breaker.MinSamples,
-					Cooldown:         cfg.Breaker.Cooldown,
-					HalfOpenMax:      cfg.Breaker.HalfOpenMax,
-					SuccessThreshold: cfg.Breaker.SuccessThreshold,
-					SlowLatency:      cfg.Breaker.SlowLatency,
-				})
+				brk = newBreakerFromConfig(cfg.Breaker)
 			}
 		}
-		client := provider.NewBackend(provider.Options{
-			Name:          bc.Name,
-			BaseURL:       bc.BaseURL,
-			APIVersion:    bc.APIVersion,
-			Protocol:      bc.Protocol,
-			APIKey:        bc.APIKey,
-			ModelPrefix:   bc.ModelPrefix,
-			ModelMap:      bc.ModelMap,
-			Headers:       bc.Headers,
-			Timeout:       bc.Timeout,
-			Capacity:      bc.Capacity,
-			HealthPath:    effectiveHealthPath(bc),
-			HealthTimeout: bc.HealthTimeout,
-			Transport:     transport,
-		})
+
 		br := &backendRuntime{cfg: bc, client: client, breaker: brk}
-		br.healthy.Store(true)
+		if old != nil {
+			br.healthy.Store(old.healthy.Load())
+			br.cooldownUntil.Store(old.cooldownUntil.Load())
+		} else {
+			br.healthy.Store(true)
+		}
 		newBackends[bc.Name] = br
 	}
 
-	newRoutes := make([]*routeRuntime, 0, len(cfg.Routes))
-	for i := range cfg.Routes {
-		rc := cfg.Routes[i]
-		rr := &routeRuntime{cfg: rc}
-		for _, bn := range rc.Backends {
-			if br, ok := newBackends[bn]; ok {
-				rr.backends = append(rr.backends, br)
-			}
+	var toClose []*provider.Backend
+	for _, old := range oldBackends {
+		if old.client != nil && !reusedClients[old.client] {
+			toClose = append(toClose, old.client)
 		}
-		newRoutes = append(newRoutes, rr)
 	}
 
-	// Swap the view atomically.
+	newRoutes := compileRoutes(cfg, newBackends)
+
 	r.mu.Lock()
 	r.cfg = cfg
 	r.backends = newBackends
 	r.routes = newRoutes
 	r.policy = compilePolicy(cfg)
 	r.mu.Unlock()
+
+	for _, c := range toClose {
+		c.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -270,14 +282,12 @@ func (r *Router) Route(model string) *RouteInfo {
 	return rr.Info()
 }
 
-// routeRuntime returns the route runtime matching a model, or the catch-all.
-func (r *Router) routeRuntime(model string) *routeRuntime {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if len(r.routes) == 0 {
+// routeFrom finds the matching route in an immutable route slice.
+func routeFrom(routes []*routeRuntime, model string) *routeRuntime {
+	if len(routes) == 0 {
 		return nil
 	}
-	for _, rt := range r.routes {
+	for _, rt := range routes {
 		if len(rt.cfg.Models) == 0 {
 			continue // catch-all checked last
 		}
@@ -287,13 +297,27 @@ func (r *Router) routeRuntime(model string) *routeRuntime {
 			}
 		}
 	}
-	// Fall back to a catch-all route.
-	for _, rt := range r.routes {
+	for _, rt := range routes {
 		if len(rt.cfg.Models) == 0 {
 			return rt
 		}
 	}
 	return nil
+}
+
+// routeRuntime returns the route runtime matching a model, or the catch-all.
+func (r *Router) routeRuntime(model string) *routeRuntime {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return routeFrom(r.routes, model)
+}
+
+// snapshotFor freezes the route and policy for one request under a single
+// lock, so an in-flight request is unaffected by a concurrent Reload.
+func (r *Router) snapshotFor(model string) (*routeRuntime, *policy) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return routeFrom(r.routes, model), r.policy
 }
 
 // resolveBackends returns an ordered candidate list for a request on rt,
@@ -437,11 +461,10 @@ func retryableErr(err error, p *policy) bool {
 // auth passthrough. Attempts are made across eligible backends until one
 // returns a non-retryable status or the attempt budget is exhausted.
 func (r *Router) Execute(ctx context.Context, model, endpoint string, body []byte, header http.Header) (*Outcome, error) {
-	rt := r.routeRuntime(model)
+	rt, p := r.snapshotFor(model)
 	if rt == nil {
 		return nil, errors.New("no route for model " + model)
 	}
-	p := r.policy
 	cands := r.resolveBackends(rt)
 	if len(cands) == 0 {
 		return nil, errors.New("no eligible backends for route " + rt.cfg.Name)
@@ -465,7 +488,7 @@ func (r *Router) Execute(ctx context.Context, model, endpoint string, body []byt
 			lastErr = errors.New("all backends unavailable (circuit open or in cooldown)")
 			break
 		}
-		out, retry, err := r.tryOne(ctx, br, endpoint, body, header)
+		out, retry, err := r.tryOne(ctx, br, endpoint, body, header, p)
 		if err == nil && !retry {
 			return &Outcome{
 				Backend:    br.cfg.Name,
@@ -494,7 +517,7 @@ func (r *Router) Execute(ctx context.Context, model, endpoint string, body []byt
 			lastErr = fmt.Errorf("upstream %s returned status %d", br.cfg.Name, out.StatusCode)
 		}
 		if attempt < p.retryMax-1 {
-			wait := r.attemptWait(attempt, out)
+			wait := r.attemptWait(attempt, out, p)
 			select {
 			case <-time.After(wait):
 			case <-ctx.Done():
@@ -524,19 +547,19 @@ func (r *Router) Execute(ctx context.Context, model, endpoint string, body []byt
 
 // attemptWait computes the wait before the next attempt: Retry-After for
 // status retries, exponential backoff + jitter for transport errors.
-func (r *Router) attemptWait(attempt int, out *provider.Result) time.Duration {
+func (r *Router) attemptWait(attempt int, out *provider.Result, p *policy) time.Duration {
 	if out != nil {
 		if wait := retryAfter(out.Header); wait > 0 {
 			// Cap Retry-After to avoid unbounded stalls.
-			if wait > r.policy.maxBackoff {
-				wait = r.policy.maxBackoff
+			if wait > p.maxBackoff {
+				wait = p.maxBackoff
 			}
 			return wait
 		}
 	}
-	backoff := r.policy.backoffBase * time.Duration(1<<uint(attempt))
-	if backoff > r.policy.maxBackoff {
-		backoff = r.policy.maxBackoff
+	backoff := p.backoffBase * time.Duration(1<<uint(attempt))
+	if backoff > p.maxBackoff {
+		backoff = p.maxBackoff
 	}
 	return backoff + time.Duration(rand.Int63n(int64(backoff/5+1)))
 }
@@ -561,9 +584,9 @@ func (r *Router) pickBackend(cands []*backendRuntime) *backendRuntime {
 
 // tryOne performs a single backend attempt and reports whether the status
 // should be retried elsewhere. The breaker is updated on outcome.
-func (r *Router) tryOne(ctx context.Context, br *backendRuntime, endpoint string, body []byte, header http.Header) (*provider.Result, bool, error) {
+func (r *Router) tryOne(ctx context.Context, br *backendRuntime, endpoint string, body []byte, header http.Header, p *policy) (*provider.Result, bool, error) {
 	start := time.Now()
-	res, err := br.client.Do(ctx, endpoint, body, header, r.policy.maxBodyBytes)
+	res, err := br.client.Do(ctx, endpoint, body, header, p.maxBodyBytes)
 	lat := time.Since(start)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -576,7 +599,7 @@ func (r *Router) tryOne(ctx context.Context, br *backendRuntime, endpoint string
 		if r.metrics != nil {
 			r.metrics.Counter("router_backend_errors_total", 1)
 		}
-		return nil, retryableErr(err, r.policy), err
+		return nil, retryableErr(err, p), err
 	}
 	if res.StatusCode >= 200 && res.StatusCode < 300 {
 		if br.breaker != nil {
@@ -589,12 +612,12 @@ func (r *Router) tryOne(ctx context.Context, br *backendRuntime, endpoint string
 		// failure; pass them through to the caller.
 		return res, false, nil
 	}
-	if backendAttributableStatus(res.StatusCode, r.policy) {
+	if backendAttributableStatus(res.StatusCode, p) {
 		if br.breaker != nil {
 			br.breaker.Failure()
 		}
 	}
-	return res, retryableStatus(res.StatusCode, r.policy), nil
+	return res, retryableStatus(res.StatusCode, p), nil
 }
 
 func (r *Router) rotate(cands []*backendRuntime, br *backendRuntime) {
@@ -613,7 +636,7 @@ func (r *Router) rotate(cands []*backendRuntime, br *backendRuntime) {
 // Stream routes a streaming request. The returned stream must be drained and
 // closed by the caller.
 func (r *Router) Stream(ctx context.Context, model, endpoint string, body []byte, header http.Header) (*StreamOutcome, error) {
-	rt := r.routeRuntime(model)
+	rt, p := r.snapshotFor(model)
 	if rt == nil {
 		return nil, errors.New("no route for model " + model)
 	}
@@ -628,7 +651,7 @@ func (r *Router) Stream(ctx context.Context, model, endpoint string, body []byte
 	}
 	body = rewritten
 
-	for attempt := 0; attempt < r.policy.retryMax; attempt++ {
+	for attempt := 0; attempt < p.retryMax; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -647,9 +670,9 @@ func (r *Router) Stream(ctx context.Context, model, endpoint string, body []byte
 			if r.metrics != nil {
 				r.metrics.Counter("router_backend_errors_total", 1)
 			}
-			br.park(r.policy.cooldown)
-			if retryableErr(err, r.policy) && attempt < r.policy.retryMax-1 {
-				wait := r.attemptWait(attempt, nil)
+			br.park(p.cooldown)
+			if retryableErr(err, p) && attempt < p.retryMax-1 {
+				wait := r.attemptWait(attempt, nil, p)
 				select {
 				case <-time.After(wait):
 				case <-ctx.Done():
@@ -676,15 +699,15 @@ func (r *Router) Stream(ctx context.Context, model, endpoint string, body []byte
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		attributable := backendAttributableStatus(stream.StatusCode, r.policy)
+		attributable := backendAttributableStatus(stream.StatusCode, p)
 		if attributable && br.breaker != nil {
 			br.breaker.Failure()
 		}
 		if attributable {
-			br.park(r.policy.cooldown)
+			br.park(p.cooldown)
 		}
-		if retryableStatus(stream.StatusCode, r.policy) && attempt < r.policy.retryMax-1 {
-			wait := r.attemptWait(attempt, &provider.Result{Header: stream.Header})
+		if retryableStatus(stream.StatusCode, p) && attempt < p.retryMax-1 {
+			wait := r.attemptWait(attempt, &provider.Result{Header: stream.Header}, p)
 			select {
 			case <-time.After(wait):
 			case <-ctx.Done():

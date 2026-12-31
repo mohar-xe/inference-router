@@ -132,6 +132,14 @@ func (b *Backend) Name() string { return b.name }
 // Protocol returns the backend's wire protocol.
 func (b *Backend) Protocol() config.Protocol { return b.protocol }
 
+// CloseIdleConnections closes pooled idle connections held by this backend's
+// transport. In-flight requests are unaffected.
+func (b *Backend) CloseIdleConnections() {
+	if b.client != nil {
+		b.client.CloseIdleConnections()
+	}
+}
+
 // acquire books a capacity slot, waiting on ctx.
 func (b *Backend) acquire(ctx context.Context) error {
 	if b.sem == nil {

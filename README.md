@@ -254,13 +254,31 @@ See [`config.example.yaml`](config.example.yaml) for all options. Highlights:
 ### Hot reload
 
 The config is watched via a poller (disable with `-reload 0`). On change (valid
-parse), routing, rate-limit rules, cache sizing, and auth config are swapped
-atomically. Auth is read per request, so key rotation, enable/disable, and
-exempt-path changes take effect immediately on reload. Circuit-breaker state
-for surviving backends is preserved, and the rate limiter's eviction janitor is
-retired and restarted. Parse errors keep the previous config live and are
-logged. `SIGTERM`/`SIGINT` trigger graceful shutdown (drains in-flight requests
-up to `server.shutdown_timeout`).
+parse) the reload is surgical:
+
+- **Backends:** an unchanged backend config with unchanged breaker tuning keeps
+  its exact runtime (connection pool, capacity semaphore, breaker state, health
+  and cooldown flags). If a backend's config changes, it gets a new client but
+  carries its `healthy`/`cooldown` state by backend name; its breaker state is
+  preserved unless breaker tuning changed, in which case a new breaker is built
+  with the new tuning. Replaced/removed clients close their idle connections
+  after the swap (in-flight connections are unaffected).
+- **Rate limiter:** kept as-is (including bucket state and janitor) when the
+  global + per-route rate-limit rules are unchanged; rebuilt only when those
+  rules change.
+- **Response cache:** kept as-is (including cached entries) when the global
+  cache config and per-route cache rules are unchanged; rebuilt only when that
+  config changes.
+- **Auth and logging:** auth config is read per request, so key rotation,
+  enable/disable, and exempt-path changes take effect immediately; log level and
+  JSON format update atomically on the existing logger.
+- **Per-request isolation:** each request freezes its config snapshot and
+  routing policy at entry, so an in-flight request never observes a mix of old
+  and new config.
+
+Parse errors keep the previous config live and are logged. `SIGTERM`/`SIGINT`
+trigger graceful shutdown (drains in-flight requests up to
+`server.shutdown_timeout`).
 
 ---
 
@@ -274,10 +292,6 @@ gaps at the current commit, not hidden behaviour:
   Anthropic-compatible proxy, but request/response bodies and SSE frames are
   still OpenAI-shaped. A full Anthropic Messages adapter (system prompt move,
   `max_tokens`, stop sequences, content-block mapping) is not implemented yet.
-- **Hot reload is not fully surgical.** Routing, breakers (for surviving
-  backends), limiter rules, cache, and auth are rebuilt on reload; cached
-  entries and rate-limit bucket state do not currently survive a reload. Auth
-  key rotation itself does take effect immediately.
 - **Single-replica state.** Rate limits, budgets, and caches are in-process.
   Running multiple replicas multiplies effective limits and does not share
   cache entries.

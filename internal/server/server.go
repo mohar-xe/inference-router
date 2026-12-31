@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,25 +67,11 @@ func New(cfg *config.Config, log *Logger) (*Server, error) {
 		return nil, err
 	}
 
-	var lim *ratelimit.Limiter
-	if cfg.RateLimit.Enabled || routesHaveLimits(cfg.Routes) {
-		rules := []ratelimit.Rule{}
-		if cfg.RateLimit.Enabled {
-			rules = append(rules, ratelimit.Rule{Name: "global", RPS: cfg.RateLimit.RPS, Burst: cfg.RateLimit.Burst})
-		}
-		for _, rt := range cfg.Routes {
-			if rt.RateLimit != nil {
-				rules = append(rules, ratelimit.Rule{Name: "route:" + rt.Name, RPS: rt.RateLimit.RPS, Burst: rt.RateLimit.Burst})
-			}
-		}
-		lim = ratelimit.New(rules, 100_000)
+	lim := buildLimiter(cfg)
+	if lim != nil {
 		r.SetLimiter(lim)
 	}
-
-	var c *cache.Cache
-	if cfg.Cache.Enabled {
-		c = cache.New(cfg.Cache.MaxSize, cfg.Cache.MaxEntryBytes)
-	}
+	c := buildSharedCache(cfg)
 
 	s := &Server{
 		router:  r,
@@ -103,6 +90,69 @@ func New(cfg *config.Config, log *Logger) (*Server, error) {
 	s.routeCaches.Store(buildRouteCaches(cfg))
 	s.registerMetrics()
 	return s, nil
+}
+
+// buildLimiter compiles global + route rate-limit rules, or nil if none.
+func buildLimiter(cfg *config.Config) *ratelimit.Limiter {
+	if !cfg.RateLimit.Enabled && !routesHaveLimits(cfg.Routes) {
+		return nil
+	}
+	rules := []ratelimit.Rule{}
+	if cfg.RateLimit.Enabled {
+		rules = append(rules, ratelimit.Rule{Name: "global", RPS: cfg.RateLimit.RPS, Burst: cfg.RateLimit.Burst})
+	}
+	for _, rt := range cfg.Routes {
+		if rt.RateLimit != nil {
+			rules = append(rules, ratelimit.Rule{Name: "route:" + rt.Name, RPS: rt.RateLimit.RPS, Burst: rt.RateLimit.Burst})
+		}
+	}
+	return ratelimit.New(rules, 100_000)
+}
+
+// buildSharedCache builds the shared response cache, or nil when disabled.
+func buildSharedCache(cfg *config.Config) *cache.Cache {
+	if !cfg.Cache.Enabled {
+		return nil
+	}
+	return cache.New(cfg.Cache.MaxSize, cfg.Cache.MaxEntryBytes)
+}
+
+// limiterConfigEqual reports whether the global and per-route rate-limit
+// rules are unchanged so an existing limiter (and its bucket state) can stay.
+func limiterConfigEqual(a, b *config.Config) bool {
+	if !reflect.DeepEqual(a.RateLimit, b.RateLimit) {
+		return false
+	}
+	return reflect.DeepEqual(routeLimits(a), routeLimits(b))
+}
+
+func routeLimits(cfg *config.Config) map[string]config.RateLimitRule {
+	m := make(map[string]config.RateLimitRule)
+	for _, rt := range cfg.Routes {
+		if rt.RateLimit != nil {
+			m[rt.Name] = *rt.RateLimit
+		}
+	}
+	return m
+}
+
+// cacheConfigEqual reports whether the global cache settings and route cache
+// rules are unchanged so cached entries can be kept across a reload.
+func cacheConfigEqual(a, b *config.Config) bool {
+	if !reflect.DeepEqual(a.Cache, b.Cache) {
+		return false
+	}
+	return reflect.DeepEqual(routeCachesCfg(a), routeCachesCfg(b))
+}
+
+func routeCachesCfg(cfg *config.Config) map[string]config.CacheRule {
+	m := make(map[string]config.CacheRule)
+	for _, rt := range cfg.Routes {
+		if rt.Cache != nil {
+			m[rt.Name] = *rt.Cache
+		}
+	}
+	return m
 }
 
 // routesHaveLimits reports whether any route defines a rate limit rule.
@@ -158,45 +208,41 @@ func (s *Server) janitorStop(lim *ratelimit.Limiter) {
 	}
 }
 
-// Reload swaps the config and recompiles routing, rate-limit rules, and cache
-// sizing. Circuit breaker state for surviving backends is preserved by the
-// router's Reload. All swapped state is published via atomics so in-flight
-// handlers always observe a consistent snapshot.
+// Reload swaps the config surgically: routing/backends are recompiled by the
+// router (preserving state for surviving backends), the rate limiter and
+// response cache are rebuilt only when their config actually changed, and auth
+// / log level take effect through the atomic config pointer and logger.
+// In-flight handlers hold a per-request config snapshot, so the swap is
+// consistent for the life of each request.
 func (s *Server) Reload(ncfg *config.Config) error {
+	if ncfg == nil {
+		return errors.New("nil config")
+	}
+	old := s.cfg.Load()
 	if err := s.router.Reload(ncfg); err != nil {
 		return err
 	}
 
-	// Rebuild the rate limiter rules.
-	var lim *ratelimit.Limiter
-	if ncfg.RateLimit.Enabled || routesHaveLimits(ncfg.Routes) {
-		rules := []ratelimit.Rule{}
-		if ncfg.RateLimit.Enabled {
-			rules = append(rules, ratelimit.Rule{Name: "global", RPS: ncfg.RateLimit.RPS, Burst: ncfg.RateLimit.Burst})
+	if !limiterConfigEqual(old, ncfg) {
+		lim := buildLimiter(ncfg)
+		if prev := s.limiter.Swap(lim); prev != nil {
+			s.janitorStop(prev)
 		}
-		for _, rt := range ncfg.Routes {
-			if rt.RateLimit != nil {
-				rules = append(rules, ratelimit.Rule{Name: "route:" + rt.Name, RPS: rt.RateLimit.RPS, Burst: rt.RateLimit.Burst})
-			}
+		if lim != nil {
+			s.janitorStart(lim)
 		}
-		lim = ratelimit.New(rules, 100_000)
-	}
-	if old := s.limiter.Swap(lim); old != nil {
-		s.janitorStop(old)
-	}
-	if lim != nil {
-		s.janitorStart(lim)
+		s.router.SetLimiter(lim)
 	}
 
-	// Rebuild the cache sizing.
-	var c *cache.Cache
-	if ncfg.Cache.Enabled {
-		c = cache.New(ncfg.Cache.MaxSize, ncfg.Cache.MaxEntryBytes)
+	if !cacheConfigEqual(old, ncfg) {
+		s.cache.Store(buildSharedCache(ncfg))
+		s.routeCaches.Store(buildRouteCaches(ncfg))
 	}
-	s.cache.Store(c)
-	s.routeCaches.Store(buildRouteCaches(ncfg))
 
 	s.cfg.Store(ncfg)
+	if s.log != nil {
+		s.log.SetConfig(ncfg.Logging.Level, ncfg.Logging.JSON)
+	}
 	return nil
 }
 
@@ -240,7 +286,32 @@ func (s *Server) chain(h http.Handler) http.Handler {
 	h = s.metricsMiddleware(h)
 	h = s.requestIDMiddleware(h)
 	h = s.authMiddleware(h)
+	h = s.configSnapshotMiddleware(h)
 	return h
+}
+
+type configCtxKey struct{}
+
+// configSnapshotMiddleware freezes the current config pointer for the whole
+// request so a concurrent reload cannot make a single request observe two
+// different configurations.
+func (s *Server) configSnapshotMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cfg := s.cfg.Load()
+		ctx := context.WithValue(r.Context(), configCtxKey{}, cfg)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// cfgFor returns the request's frozen config snapshot, falling back to the
+// current config for handlers invoked outside the middleware chain in tests.
+func (s *Server) cfgFor(r *http.Request) *config.Config {
+	if r != nil {
+		if cfg, ok := r.Context().Value(configCtxKey{}).(*config.Config); ok && cfg != nil {
+			return cfg
+		}
+	}
+	return s.cfg.Load()
 }
 
 // Serve starts the HTTP server and blocks until shutdown. It returns once
@@ -426,7 +497,7 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 // key rotation, enable/disable, and exempt-path changes take effect on reload.
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cfg := s.cfg.Load().Auth
+		cfg := s.cfgFor(r).Auth
 		if !cfg.Enabled {
 			next.ServeHTTP(w, r)
 			return
@@ -472,14 +543,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 // handleReady reports liveness/draining and, when configured, whether at
 // least one backend is healthy.
-func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	if !s.healthy.Load() {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		fmt.Fprint(w, `{"status":"draining"}`)
 		return
 	}
-	if s.cfg.Load().Server.RequireHealthyBackend && !s.router.AnyHealthyBackend() {
+	if s.cfgFor(r).Server.RequireHealthyBackend && !s.router.AnyHealthyBackend() {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		fmt.Fprint(w, `{"status":"no healthy backends"}`)
@@ -508,7 +579,7 @@ type body struct {
 // inferRequest reads the body, extracts model + stream, and returns the raw
 // bytes for forwarding.
 func (s *Server) inferRequest(w http.ResponseWriter, r *http.Request) ([]byte, body, bool) {
-	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.Load().Server.MaxBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, s.cfgFor(r).Server.MaxBodyBytes)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "error reading request body", http.StatusBadRequest)
@@ -575,7 +646,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	var list []modelEntry
 	seen := map[string]bool{}
-	for _, rt := range s.cfg.Load().Routes {
+	for _, rt := range s.cfgFor(r).Routes {
 		for _, m := range rt.Models {
 			seen[m] = true
 		}
@@ -603,7 +674,7 @@ func (s *Server) applyRateLimit(w http.ResponseWriter, r *http.Request, model st
 	if lim == nil {
 		return true
 	}
-	cfg := s.cfg.Load()
+	cfg := s.cfgFor(r)
 	rt := s.routeForModel(model)
 	keys := cfg.RateLimit.Keys
 	if len(keys) == 0 {
