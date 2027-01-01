@@ -1,0 +1,29 @@
+{
+  "name": "stb-gateway",
+  "main": "src/index.js",
+  "account_id": "36bf53432d522ba8485d965bafa566da",
+  "compatibility_date": "2026-12-30",
+  "upload_source_maps": true,
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true
+  },
+  "vpc_services": [
+    {
+      "binding": "STB_GATEWAY",
+      "service_id": "01a2d17e-cf1d-7231-a409-87c8d8027585",
+      "remote": true
+    }
+  ],
+  "ratelimits": [
+    {
+      "name": "GATEWAY_RATE_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 120,
+        "period": 60
+      }
+    }
+  ]
+}

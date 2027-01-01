@@ -411,7 +411,10 @@ gaps at the current commit, not hidden behaviour:
   only the three fixed model routes plus `/v1/status`; there is no arbitrary
   proxy path, no analysis route (Stockfish `/analyze` is intentionally not
   exposed), and no cross-replica coordination. Public exposure still requires
-  Cloudflare Tunnel + Access/WAF + nginx allowlist per `deploy/stb/`.
+  the Access-protected `stb-gateway` Worker + Workers VPC/outbound tunnel +
+  nginx allowlist per `deploy/stb/` and `deploy/cloudflare/stb-gateway-worker/`
+  (Workers Rate Limiting is a coarse edge guard where a zone-level WAF is not
+  available).
 
 Corrections to earlier README claims: streaming relays now flush each frame
 (the response writer wrapper preserves `http.Flusher`); 3xx responses are

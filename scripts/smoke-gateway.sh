@@ -3,8 +3,14 @@
 # Tunnel/nginx or directly against loopback during deployment).
 #
 # Usage:
-#   BASE_URL=https://<approved-hostname> GATEWAY_KEY=<key> ./scripts/smoke-gateway.sh
+#   BASE_URL=https://stb-gateway.mohar7.workers.dev \
+#     ACCESS_CLIENT_ID=... ACCESS_CLIENT_SECRET=... \
+#     GATEWAY_KEY=<key> ./scripts/smoke-gateway.sh
 #   BASE_URL=http://127.0.0.1:8082 GATEWAY_KEY=<key> ./scripts/smoke-gateway.sh
+#
+# ACCESS_CLIENT_ID/ACCESS_CLIENT_SECRET (or STB_ACCESS_CLIENT_ID/SECRET) are
+# required when calling the workers.dev gateway through Cloudflare Access, and
+# omitted for direct loopback smoke tests.
 #
 # Optional: SMOKE_BURST=1 to include a burst/Retry-After check (generates
 # request load; use only in a controlled test window).
@@ -12,9 +18,19 @@ set -uo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8082}"
 GATEWAY_KEY="${GATEWAY_KEY:-${STB_GATEWAY_KEY:-}}"
+ACCESS_CLIENT_ID="${ACCESS_CLIENT_ID:-${STB_ACCESS_CLIENT_ID:-}}"
+ACCESS_CLIENT_SECRET="${ACCESS_CLIENT_SECRET:-${STB_ACCESS_CLIENT_SECRET:-}}"
 if [ -z "$GATEWAY_KEY" ]; then
   echo "GATEWAY_KEY (or STB_GATEWAY_KEY) is required" >&2
   exit 2
+fi
+ACCESS_ARGS=()
+if [ -n "$ACCESS_CLIENT_ID" ] || [ -n "$ACCESS_CLIENT_SECRET" ]; then
+  if [ -z "$ACCESS_CLIENT_ID" ] || [ -z "$ACCESS_CLIENT_SECRET" ]; then
+    echo "both ACCESS_CLIENT_ID and ACCESS_CLIENT_SECRET are required" >&2
+    exit 2
+  fi
+  ACCESS_ARGS=(-H "CF-Access-Client-Id: $ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $ACCESS_CLIENT_SECRET")
 fi
 BASE_URL="${BASE_URL%/}"
 TMP="$(mktemp -d)"
@@ -24,6 +40,7 @@ FAIL=0
 req() { # method path [data-file] [content-type] [auth]
   local method="$1" path="$2" data="${3:-}" ctype="${4:-}" auth="${5:-yes}" out
   local args=(-sS -o "$TMP/body" -D "$TMP/headers" -w '%{http_code}' -X "$method" --max-time 30)
+  args+=("${ACCESS_ARGS[@]}")
   if [ "$auth" = "yes" ]; then args+=(-H "Authorization: Bearer $GATEWAY_KEY"); fi
   if [ -n "$ctype" ]; then args+=(-H "Content-Type: $ctype"); fi
   if [ -n "$data" ]; then args+=(--data-binary "@$data"); fi
@@ -73,6 +90,13 @@ else
   printf 'RIFF' > "$WAV"
 fi
 
+# If Access is in use, a request without its service-token headers must not
+# reach the gateway.
+if [ "${#ACCESS_ARGS[@]}" -gt 0 ]; then
+  code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$BASE_URL/v1/status" 2>/dev/null || echo 000)"
+  check_status "blocked without Access token" "302 403" "$code"
+fi
+
 # Missing/wrong auth must be 401 JSON.
 code="$(req GET /v1/status '' '' no)"
 check_status "status without key" 401 "$code"
@@ -89,6 +113,7 @@ done
 
 # ChessASR sample WAV (curl -F builds a proper multipart upload).
 code="$(curl -sS -o "$TMP/body" -D "$TMP/headers" -w '%{http_code}' --max-time 30 \
+  "${ACCESS_ARGS[@]}" \
   -H "Authorization: Bearer $GATEWAY_KEY" -F "file=@$WAV;type=audio/wav" -F "language=en" \
   "$BASE_URL/v1/audio/transcriptions" 2>/dev/null || echo 000)"
 check_status "ChessASR transcription" 200 "$code"
@@ -116,18 +141,35 @@ code="$(req GET /v1/audio/transcriptions '' '' yes)"
 check_status "GET audio rejected" 405 "$code"
 
 if [ "${SMOKE_BURST:-0}" = "1" ]; then
-  echo "Running controlled burst check..."
-  burst=0
-  for i in $(seq 1 80); do
-    code="$(req POST /v1/chess/stockfish/move "$TMP/stock.json" 'application/json' yes)"
-    if [ "$code" = "429" ] || [ "$code" = "503" ]; then
-      burst=1
-      break
+  echo "Running controlled burst check (concurrent /v1/status)..."
+  BURST_DIR="$TMP/burst"
+  mkdir -p "$BURST_DIR"
+  export BASE_URL GATEWAY_KEY ACCESS_CLIENT_ID ACCESS_CLIENT_SECRET BURST_DIR
+  : > "$TMP/burst.codes"
+  seq 1 180 | xargs -P 40 -n 1 bash -c '
+    args=(-sS -o "$BURST_DIR/$1.b" -D "$BURST_DIR/$1.h" -w "%{http_code}\n" --max-time 20)
+    args+=(-H "Authorization: Bearer $GATEWAY_KEY")
+    if [ -n "$ACCESS_CLIENT_ID" ]; then
+      args+=(-H "CF-Access-Client-Id: $ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $ACCESS_CLIENT_SECRET")
     fi
-  done
-  if [ "$burst" = "1" ]; then
+    curl "${args[@]}" "$BASE_URL/v1/status" 2>/dev/null || echo 000
+  ' _ >> "$TMP/burst.codes" 2>/dev/null
+  sort "$TMP/burst.codes" | uniq -c | sed 's/^/  burst status /'
+  if grep -qE '^(429|503|504)$' "$TMP/burst.codes"; then
     echo "PASS burst produced 429/503"
-    check_header "burst Retry-After" "Retry-After" "[0-9]"
+    retry_ok=0
+    retry_body_ok=0
+    for h in "$BURST_DIR"/*.h; do
+      if grep -qE '^HTTP/[0-9.]+ (429|503|504)' "$h"; then
+        if grep -qiE '^Retry-After: [0-9]+' "$h"; then retry_ok=1; fi
+        if grep -q '"error"' "${h%.h}.b" 2>/dev/null && grep -q '"code"' "${h%.h}.b" 2>/dev/null; then
+          retry_body_ok=1
+        fi
+      fi
+      [ "$retry_ok" = "1" ] && [ "$retry_body_ok" = "1" ] && break
+    done
+    if [ "$retry_ok" = "1" ]; then echo "PASS burst Retry-After"; else echo "FAIL burst Retry-After" >&2; FAIL=1; fi
+    if [ "$retry_body_ok" = "1" ]; then echo "PASS burst JSON error body"; else echo "FAIL burst JSON error body" >&2; FAIL=1; fi
   else
     echo "FAIL burst produced neither 429 nor 503" >&2
     FAIL=1

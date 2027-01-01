@@ -1,20 +1,23 @@
 # Template only — do not commit real tunnel credentials.
-# Install root-only (0600) at /root/.cloudflared/config.yml after creating a
-# named tunnel for an APPROVED Cloudflare-managed hostname.
 #
-#   cloudflared tunnel create stb-chesstatic
-#   cloudflared tunnel route dns stb-chesstatic <APPROVED_HOSTNAME>
+# Outbound-only named Cloudflare Tunnel used as the Workers VPC origin for
+# stb-gateway.mohar7.workers.dev. There is intentionally NO ingress block and
+# no public hostname/DNS route: browsers cannot use this tunnel directly, and
+# only the Access-protected stb-gateway Worker reaches the STB through its
+# Workers VPC binding. No Cloudflare zone/domain is required.
+#
+# Create the locally-managed tunnel (after `cloudflared tunnel login` or with
+# an account API token / existing cert.pem):
+#   cloudflared tunnel create stb-gateway
 #   install -o root -g root -m 0600 cloudflared-config.yml /root/.cloudflared/config.yml
+#   install -o root -g root -m 0600 <tunnel-id>.json /root/.cloudflared/
+#
+# Then create the Workers VPC service pointing at the tunnel/loopback listener:
+#   npx wrangler vpc service create stb-model-gateway \
+#     --type http --tunnel-id <tunnel-id> --ipv4 127.0.0.1 --http-port 8095
+#
+# Start via deploy/stb/start-cloudflared.sh; it exposes metrics on
+# 127.0.0.1:20241 so the watchdog can check tunnel readiness.
 
 tunnel: REPLACE_WITH_TUNNEL_ID
 credentials-file: /root/.cloudflared/REPLACE_WITH_TUNNEL_ID.json
-
-ingress:
-  - hostname: REPLACE_WITH_APPROVED_HOSTNAME
-    service: http://127.0.0.1:8095
-    originRequest:
-      connectTimeout: 5s
-      tlsTimeout: 5s
-      keepAliveTimeout: 30s
-      keepAliveConnections: 8
-  - service: http_status:404
