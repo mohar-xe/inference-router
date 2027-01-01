@@ -67,6 +67,10 @@ curl http://localhost:8080/v1/chat/completions \
 | `POST /v1/completions` | Completions (sync + SSE streaming) |
 | `POST /v1/embeddings` | Embeddings (sync) |
 | `GET  /v1/models` | List of configured models |
+| `POST /v1/audio/transcriptions` | ChessASR gateway (multipart, fixed upstream path) — when `model_gateway.enabled` |
+| `POST /v1/chess/maia/move` | Maia bot move gateway — when `model_gateway.enabled` |
+| `POST /v1/chess/stockfish/move` | Stockfish move gateway — when `model_gateway.enabled` |
+| `GET  /v1/status` | Authenticated model-gateway load/latency snapshot — when `model_gateway.enabled` |
 | `GET  /healthz` | Health (down while draining) |
 | `GET  /readyz` | Readiness (draining, or no healthy backends when `server.require_healthy_backend`) |
 | `GET  /livez` | Liveness |
@@ -81,6 +85,96 @@ Optional auth: static bearer keys (constant-time compare). `X-Tenant-ID`,
 `X-Request-Id` (generated if absent and echoed in response + logs), and OpenAI
 org/project headers pass through to upstreams. Successful responses carry
 `X-Backend` and `X-Route-Name`; cache hits carry `X-Cache: HIT`.
+
+---
+
+## Chess model gateway (STB)
+
+The router can also act as the single authenticated, allowlisted gateway for
+the home STB's three chess model services. It is configured separately from
+text LLM routes via `model_gateway:` (see
+[`config.stb.example.yaml`](config.stb.example.yaml)); no arbitrary upstream
+path or URL is ever accepted from callers.
+
+| Route | Upstream (fixed) | Request rules | Response allowlist |
+|---|---|---|---|
+| `POST /v1/audio/transcriptions` | ChessASR `POST /v1/audio/transcriptions` | `multipart/form-data` with boundary, raw multipart bytes forwarded unchanged, 2 MiB cap, query only `language`/`response_format` | `{"text": "..."}` |
+| `POST /v1/chess/maia/move` | Maia `POST /move` | JSON <= 8 KiB: `fen` required/bounded, `bot` allowlisted, optional finite `temperature` 0–5, integer `seed`; unknown fields rejected | `uci`, `san`, `p`, `winProb`, `bot` |
+| `POST /v1/chess/stockfish/move` | Stockfish `POST /move` | JSON <= 8 KiB: `fen` required/bounded; optional `skill` 0–20, `elo` 1320–3190, `depth` 1–20, `movetime_ms` 50–2000, `timeout_ms` 50–10000; unknown fields rejected | `bestmove`, `uci`, `pv`, `scoreCp`, `mate`, `depth`, `nodes` |
+
+All model routes are bearer-authenticated by the normal `auth` config and are
+rate-limited by the global rule plus an optional per-service `rate_limit`.
+Inference POSTs are **never retried** after dispatch. Each model service has
+bounded `capacity` (max in-flight), `max_queue`, and `queue_timeout`; a full
+queue or queue timeout returns `503 overloaded` with `Retry-After`, while a
+rate limit returns `429 rate_limited` with `Retry-After`. Unhealthy backends
+and open circuits return `503 unavailable`; upstream timeouts return `504
+timeout`. Health probes never take a concurrency slot or count as model load.
+
+Responses (success and failures where measurable) include:
+
+- `X-Request-Id`, `X-Stb-Model` (`chess-asr-v1` | `maia` | `stockfish`)
+- `X-Stb-Inference-Ms`, `X-Stb-Queue-Wait-Ms`, `X-Stb-Queue-Depth`
+- `X-Stb-Load` (`ok` | `busy` | `overloaded`)
+- `X-Stb-Circuit` (`closed` | `open` | `half_open`)
+
+`busy` means the service is at capacity, has queued work, or its EWMA latency
+exceeds `model_gateway.slow_latency`. `overloaded` means queue full, queue
+timeout, circuit open, unhealthy, or recent overload shedding. `Cache-Control:
+no-store` is set on every model response.
+
+### Model error contract
+
+```json
+{
+  "error": {
+    "code": "overloaded | rate_limited | unavailable | timeout | invalid_request | too_large | unauthorized",
+    "message": "short safe message",
+    "retry_after_ms": 1000
+  }
+}
+```
+
+Internal hostnames, IPs, request bodies, audio, transcripts, FENs, upstream
+error bodies, and secrets are never included in responses or logs.
+
+### `GET /v1/status`
+
+Requires normal auth (never exempt). Returns a cheap, non-blocking snapshot:
+
+```json
+{
+  "version": "v1.2.3",
+  "load": "ok",
+  "backends": {
+    "chessasr": {
+      "model": "chess-asr-v1",
+      "healthy": true,
+      "in_flight": 0,
+      "capacity": 1,
+      "queue_depth": 0,
+      "queue_max": 2,
+      "ewma_latency_ms": 2410,
+      "circuit_state": "closed",
+      "load": "ok",
+      "last_success_at": "2027-01-01T12:00:00Z",
+      "last_error_at": null
+    }
+  }
+}
+```
+
+### Client identity behind a tunnel
+
+`server.trusted_proxies` is an optional CIDR allowlist. Forwarding headers
+(`CF-Connecting-IP`, then `X-Forwarded-For`) are used for rate-limit identity
+**only** when the immediate peer is in that list. With an empty list (default),
+client-supplied forwarding headers are ignored. Behind local nginx/cloudflared
+on the STB, set `["127.0.0.1/32", "::1/128"]` and have nginx pass
+`CF-Connecting-IP`.
+
+Deployment assets for the STB tunnel/nginx allowlist/runbook live in
+[`deploy/stb/`](deploy/stb/README.md).
 
 ---
 
@@ -182,8 +276,12 @@ their own entry cap via `cache.max_size`; otherwise the global
 - `router_breaker_state{backend="..."}` (gauge per backend),
   `router_breaker_trips_total{backend="..."}`
 - `router_inflight`
+- Model gateway: `router_model_requests_total{backend,code}`, `router_model_overload_total{backend}`, `router_model_in_flight{backend}`, `router_model_queue_depth{backend}`, `router_model_ewma_latency_seconds{backend}`, histograms `router_model_queue_wait_seconds` and `router_model_inference_seconds`
 
 Structured logging (JSON or plain) with request ids and per-request latency.
+Model gateway logs record route, status, request id, queue wait, and inference
+time only — never bodies, audio, transcripts, or FENs. `/metrics` is internal
+and must not be exposed on a public tunnel hostname.
 
 ---
 
@@ -237,7 +335,14 @@ See [`config.example.yaml`](config.example.yaml) for all options. Highlights:
 
 - `${VAR}` / `${VAR:default}` env substitution inside the YAML
 - `server`, `logging`, `auth`, `rate_limit`, `cache`, `retry`, `breaker`,
-  `backends`, `routes`
+  `backends`, `routes`, `model_gateway`
+- `server.trusted_proxies` controls when forwarding headers may supply client
+  identity for rate limiting (empty by default = never trust them)
+- `model_gateway` enables the fixed ChessASR/Maia/Stockfish gateway with
+  per-service `max_body_bytes`, `capacity`, `max_queue`, `queue_timeout`,
+  health gating, circuit breaking, and optional `rate_limit`
+- [`config.stb.example.yaml`](config.stb.example.yaml) is a complete
+  loopback-only STB gateway config (no text LLM backends required)
 - Backend protocols: `openai` (OpenAI-compatible) and `anthropic`
   (`x-api-key` / `anthropic-version` shaping)
 - Backend `timeout` bounds non-streaming calls (streaming is bounded by the
@@ -301,6 +406,12 @@ gaps at the current commit, not hidden behaviour:
 - **Health checks default to `/healthz`.** Set `health_path` (or
   `health_check: off`) for llama.cpp, vLLM, Ollama, Anthropic, or other
   upstreams with different health endpoints.
+- **Model gateway is single-process and STB-shaped.** Capacity/queue state,
+  rate limits, breakers, and status live in memory in one process. It exposes
+  only the three fixed model routes plus `/v1/status`; there is no arbitrary
+  proxy path, no analysis route (Stockfish `/analyze` is intentionally not
+  exposed), and no cross-replica coordination. Public exposure still requires
+  Cloudflare Tunnel + Access/WAF + nginx allowlist per `deploy/stb/`.
 
 Corrections to earlier README claims: streaming relays now flush each frame
 (the response writer wrapper preserves `http.Flusher`); 3xx responses are
@@ -313,6 +424,7 @@ read per request; health checks are concurrent and have per-backend timeouts.
 cmd/inference_router   entrypoint (flags, signals, reload wiring)
 internal/config         schema, env substitution, validation, defaults, watcher
 internal/provider       upstream HTTP clients (OpenAI/Anthropic shaping, health checks)
+internal/gateway        fixed ChessASR/Maia/Stockfish gateway (queues, health, breakers, status)
 internal/resilience     circuit breaker + EWMA latency
 internal/ratelimit      token-bucket limiter
 internal/cache          TTL response cache

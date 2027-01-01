@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
@@ -20,15 +21,16 @@ import (
 
 // Config is the root configuration object.
 type Config struct {
-	Server    Server    `yaml:"server"`
-	Logging   Logging   `yaml:"logging"`
-	Auth      Auth      `yaml:"auth"`
-	RateLimit RateLimit `yaml:"rate_limit"`
-	Cache     Cache     `yaml:"cache"`
-	Retry     Retry     `yaml:"retry"`
-	Breaker   Breaker   `yaml:"breaker"`
-	Backends  []Backend `yaml:"backends"`
-	Routes    []Route   `yaml:"routes"`
+	Server       Server       `yaml:"server"`
+	Logging      Logging      `yaml:"logging"`
+	Auth         Auth         `yaml:"auth"`
+	RateLimit    RateLimit    `yaml:"rate_limit"`
+	Cache        Cache        `yaml:"cache"`
+	Retry        Retry        `yaml:"retry"`
+	Breaker      Breaker      `yaml:"breaker"`
+	Backends     []Backend    `yaml:"backends"`
+	Routes       []Route      `yaml:"routes"`
+	ModelGateway ModelGateway `yaml:"model_gateway"`
 }
 
 // Server configures the HTTP listener.
@@ -42,6 +44,10 @@ type Server struct {
 	// unhealthy (or disabled). Off by default so single-backend setups without
 	// health checks stay ready.
 	RequireHealthyBackend bool `yaml:"require_healthy_backend"`
+	// TrustedProxies lists CIDRs whose forwarding headers (CF-Connecting-IP,
+	// X-Forwarded-For) may be trusted for client identity. Empty means never
+	// trust client-supplied forwarding headers.
+	TrustedProxies []string `yaml:"trusted_proxies"`
 }
 
 // Logging configures structured log output.
@@ -63,7 +69,7 @@ type RateLimit struct {
 	Enabled bool     `yaml:"enabled"`
 	RPS     float64  `yaml:"rps"`
 	Burst   int      `yaml:"burst"`
-	Keys    []string `yaml:"keys"` // ip, tenant, model — dimensions to limit on
+	Keys    []string `yaml:"keys"` // ip, tenant, model, key — dimensions to limit on
 }
 
 // Cache configures the response cache.
@@ -104,6 +110,36 @@ const (
 	ProtocolOpenAI    Protocol = "openai"
 	ProtocolAnthropic Protocol = "anthropic"
 )
+
+// ModelGateway configures the fixed, allowlisted chess model gateway routes
+// (ChessASR, Maia, Stockfish) that run alongside the text LLM router.
+type ModelGateway struct {
+	Enabled          bool           `yaml:"enabled"`
+	SlowLatency      time.Duration  `yaml:"slow_latency"`
+	MaxFenLength     int            `yaml:"max_fen_length"`
+	ChessASRBackend  string         `yaml:"chessasr_backend"`
+	MaiaBackend      string         `yaml:"maia_backend"`
+	StockfishBackend string         `yaml:"stockfish_backend"`
+	MaiaBots         []string       `yaml:"maia_bots"`
+	Services         []ModelBackend `yaml:"services"`
+}
+
+// ModelBackend is a plain HTTP chess model service with bounded concurrency
+// and queueing.
+type ModelBackend struct {
+	Name          string            `yaml:"name"`
+	BaseURL       string            `yaml:"base_url"`
+	HealthPath    string            `yaml:"health_path"`
+	HealthCheck   string            `yaml:"health_check"`
+	HealthTimeout time.Duration     `yaml:"health_timeout"`
+	Timeout       time.Duration     `yaml:"timeout"`
+	MaxBodyBytes  int64             `yaml:"max_body_bytes"`
+	Capacity      int               `yaml:"capacity"`
+	MaxQueue      int               `yaml:"max_queue"`
+	QueueTimeout  time.Duration     `yaml:"queue_timeout"`
+	Headers       map[string]string `yaml:"headers"`
+	RateLimit     *RateLimitRule    `yaml:"rate_limit"`
+}
 
 // Backend is a single upstream inference endpoint.
 type Backend struct {
@@ -369,13 +405,75 @@ func (c *Config) applyDefaults() {
 			r.Cache.MatchBody = &mb
 		}
 	}
+	mg := &c.ModelGateway
+	if mg.SlowLatency == 0 {
+		mg.SlowLatency = 2500 * time.Millisecond
+	}
+	if mg.MaxFenLength == 0 {
+		mg.MaxFenLength = 256
+	}
+	if mg.ChessASRBackend == "" {
+		mg.ChessASRBackend = "chessasr"
+	}
+	if mg.MaiaBackend == "" {
+		mg.MaiaBackend = "maia"
+	}
+	if mg.StockfishBackend == "" {
+		mg.StockfishBackend = "stockfish"
+	}
+	if len(mg.MaiaBots) == 0 {
+		mg.MaiaBots = []string{"chesstatic-800", "rohit"}
+	}
+	for i := range mg.Services {
+		b := &mg.Services[i]
+		b.HealthCheck = strings.ToLower(strings.TrimSpace(b.HealthCheck))
+		if b.HealthCheck == "" {
+			b.HealthCheck = "on"
+		}
+		if b.HealthCheck != "off" && b.HealthPath == "" {
+			b.HealthPath = "/healthz"
+		}
+		if b.HealthTimeout == 0 {
+			b.HealthTimeout = 2 * time.Second
+		}
+		if b.Timeout == 0 {
+			b.Timeout = 10 * time.Second
+		}
+		if b.MaxBodyBytes == 0 {
+			if b.Name == mg.ChessASRBackend {
+				b.MaxBodyBytes = 2 << 20
+			} else {
+				b.MaxBodyBytes = 8 << 10
+			}
+		}
+		if b.Capacity == 0 {
+			b.Capacity = 1
+		}
+		if b.QueueTimeout == 0 {
+			b.QueueTimeout = time.Second
+		}
+		if b.RateLimit != nil && b.RateLimit.Burst == 0 {
+			b.RateLimit.Burst = int(b.RateLimit.RPS)
+			if b.RateLimit.Burst < 1 {
+				b.RateLimit.Burst = 1
+			}
+			b.RateLimit.Burst *= 2
+		}
+	}
 }
 
 // Validate checks the configuration for structural errors.
 func (c *Config) Validate() error {
 	var errs []error
-	if len(c.Backends) == 0 {
+	if len(c.Backends) == 0 && !(c.ModelGateway.Enabled && len(c.ModelGateway.Services) > 0) {
 		errs = append(errs, errors.New("at least one backend is required"))
+	}
+	for _, proxy := range c.Server.TrustedProxies {
+		if _, _, err := net.ParseCIDR(proxy); err != nil {
+			if net.ParseIP(proxy) == nil {
+				errs = append(errs, fmt.Errorf("server.trusted_proxies: invalid CIDR or IP %q", proxy))
+			}
+		}
 	}
 	seen := map[string]bool{}
 	for _, b := range c.Backends {
@@ -435,7 +533,76 @@ func (c *Config) Validate() error {
 		}
 		_ = i
 	}
+	errs = append(errs, c.validateModelGateway()...)
 	return errors.Join(errs...)
+}
+
+func (c *Config) validateModelGateway() []error {
+	mg := &c.ModelGateway
+	var errs []error
+	if !mg.Enabled && len(mg.Services) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, b := range mg.Services {
+		if b.Name == "" {
+			errs = append(errs, errors.New("model_gateway: service name is required"))
+			continue
+		}
+		if seen[b.Name] {
+			errs = append(errs, fmt.Errorf("model_gateway: duplicate service name %q", b.Name))
+		}
+		seen[b.Name] = true
+		if b.BaseURL == "" {
+			errs = append(errs, fmt.Errorf("model_gateway service %q: base_url is required", b.Name))
+		} else if u, err := url.Parse(b.BaseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			errs = append(errs, fmt.Errorf("model_gateway service %q: invalid base_url %q", b.Name, b.BaseURL))
+		}
+		switch b.HealthCheck {
+		case "on", "off":
+		default:
+			errs = append(errs, fmt.Errorf("model_gateway service %q: health_check must be on or off", b.Name))
+		}
+		if b.HealthTimeout < 0 {
+			errs = append(errs, fmt.Errorf("model_gateway service %q: health_timeout cannot be negative", b.Name))
+		}
+		if b.Timeout < 0 {
+			errs = append(errs, fmt.Errorf("model_gateway service %q: timeout cannot be negative", b.Name))
+		}
+		if b.MaxBodyBytes <= 0 {
+			errs = append(errs, fmt.Errorf("model_gateway service %q: max_body_bytes must be positive", b.Name))
+		}
+		if b.Capacity <= 0 {
+			errs = append(errs, fmt.Errorf("model_gateway service %q: capacity must be positive", b.Name))
+		}
+		if b.MaxQueue < 0 {
+			errs = append(errs, fmt.Errorf("model_gateway service %q: max_queue cannot be negative", b.Name))
+		}
+		if b.QueueTimeout < 0 {
+			errs = append(errs, fmt.Errorf("model_gateway service %q: queue_timeout cannot be negative", b.Name))
+		}
+	}
+	if mg.Enabled {
+		if len(mg.Services) == 0 {
+			errs = append(errs, errors.New("model_gateway: enabled but no services configured"))
+		}
+		for _, ref := range []struct{ field, name string }{
+			{"chessasr_backend", mg.ChessASRBackend},
+			{"maia_backend", mg.MaiaBackend},
+			{"stockfish_backend", mg.StockfishBackend},
+		} {
+			if ref.name == "" || !seen[ref.name] {
+				errs = append(errs, fmt.Errorf("model_gateway: %s references unknown service %q", ref.field, ref.name))
+			}
+		}
+		if mg.MaxFenLength <= 0 || mg.MaxFenLength > 4096 {
+			errs = append(errs, errors.New("model_gateway: max_fen_length must be between 1 and 4096"))
+		}
+		if len(mg.MaiaBots) == 0 {
+			errs = append(errs, errors.New("model_gateway: maia_bots cannot be empty"))
+		}
+	}
+	return errs
 }
 
 // Watch polls path every interval and calls onReload whenever the file's

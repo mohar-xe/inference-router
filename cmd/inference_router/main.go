@@ -36,6 +36,7 @@ func main() {
 		os.Exit(1)
 	}
 
+	server.Version = version
 	log := server.NewLogger(os.Stderr, cfg.Logging.Level, cfg.Logging.JSON)
 	log.Info("starting", "version", version, "config", *configPath)
 

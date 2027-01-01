@@ -1,0 +1,20 @@
+# Template only — do not commit real tunnel credentials.
+# Install root-only (0600) at /root/.cloudflared/config.yml after creating a
+# named tunnel for an APPROVED Cloudflare-managed hostname.
+#
+#   cloudflared tunnel create stb-chesstatic
+#   cloudflared tunnel route dns stb-chesstatic <APPROVED_HOSTNAME>
+#   install -o root -g root -m 0600 cloudflared-config.yml /root/.cloudflared/config.yml
+
+tunnel: REPLACE_WITH_TUNNEL_ID
+credentials-file: /root/.cloudflared/REPLACE_WITH_TUNNEL_ID.json
+
+ingress:
+  - hostname: REPLACE_WITH_APPROVED_HOSTNAME
+    service: http://127.0.0.1:8095
+    originRequest:
+      connectTimeout: 5s
+      tlsTimeout: 5s
+      keepAliveTimeout: 30s
+      keepAliveConnections: 8
+  - service: http_status:404

@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,7 @@ import (
 
 	"inference_router/internal/cache"
 	"inference_router/internal/config"
+	"inference_router/internal/gateway"
 	"inference_router/internal/metrics"
 	"inference_router/internal/provider"
 	"inference_router/internal/ratelimit"
@@ -32,13 +34,14 @@ import (
 
 // Server is the HTTP application.
 type Server struct {
-	cfg         atomic.Pointer[config.Config]
-	router      *router.Router
-	metrics     *metrics.Registry
-	log         *Logger
-	limiter     atomic.Pointer[ratelimit.Limiter]
-	cache       atomic.Pointer[cache.Cache]             // shared cache (route rules without max_size)
-	routeCaches atomic.Pointer[map[string]*cache.Cache] // route-scoped caches (rule.max_size > 0)
+	cfg          atomic.Pointer[config.Config]
+	router       *router.Router
+	metrics      *metrics.Registry
+	log          *Logger
+	limiter      atomic.Pointer[ratelimit.Limiter]
+	cache        atomic.Pointer[cache.Cache]             // shared cache (route rules without max_size)
+	routeCaches  atomic.Pointer[map[string]*cache.Cache] // route-scoped caches (rule.max_size > 0)
+	modelGateway atomic.Pointer[gateway.Gateway]         // fixed ChessASR/Maia/Stockfish gateway
 
 	// health tracking
 	healthy  atomic.Bool
@@ -80,6 +83,9 @@ func New(cfg *config.Config, log *Logger) (*Server, error) {
 	}
 	s.cfg.Store(cfg)
 	s.healthy.Store(true)
+	if cfg.ModelGateway.Enabled {
+		s.modelGateway.Store(gateway.New(cfg, m))
+	}
 	if lim != nil {
 		s.limiter.Store(lim)
 		s.janitorStart(lim)
@@ -94,7 +100,7 @@ func New(cfg *config.Config, log *Logger) (*Server, error) {
 
 // buildLimiter compiles global + route rate-limit rules, or nil if none.
 func buildLimiter(cfg *config.Config) *ratelimit.Limiter {
-	if !cfg.RateLimit.Enabled && !routesHaveLimits(cfg.Routes) {
+	if !cfg.RateLimit.Enabled && !routesHaveLimits(cfg.Routes) && !modelsHaveLimits(cfg.ModelGateway.Services) {
 		return nil
 	}
 	rules := []ratelimit.Rule{}
@@ -104,6 +110,11 @@ func buildLimiter(cfg *config.Config) *ratelimit.Limiter {
 	for _, rt := range cfg.Routes {
 		if rt.RateLimit != nil {
 			rules = append(rules, ratelimit.Rule{Name: "route:" + rt.Name, RPS: rt.RateLimit.RPS, Burst: rt.RateLimit.Burst})
+		}
+	}
+	for _, mb := range cfg.ModelGateway.Services {
+		if mb.RateLimit != nil {
+			rules = append(rules, ratelimit.Rule{Name: "model:" + mb.Name, RPS: mb.RateLimit.RPS, Burst: mb.RateLimit.Burst})
 		}
 	}
 	return ratelimit.New(rules, 100_000)
@@ -123,7 +134,20 @@ func limiterConfigEqual(a, b *config.Config) bool {
 	if !reflect.DeepEqual(a.RateLimit, b.RateLimit) {
 		return false
 	}
-	return reflect.DeepEqual(routeLimits(a), routeLimits(b))
+	if !reflect.DeepEqual(routeLimits(a), routeLimits(b)) {
+		return false
+	}
+	return reflect.DeepEqual(modelLimits(a), modelLimits(b))
+}
+
+func modelLimits(cfg *config.Config) map[string]config.RateLimitRule {
+	m := make(map[string]config.RateLimitRule)
+	for _, mb := range cfg.ModelGateway.Services {
+		if mb.RateLimit != nil {
+			m[mb.Name] = *mb.RateLimit
+		}
+	}
+	return m
 }
 
 func routeLimits(cfg *config.Config) map[string]config.RateLimitRule {
@@ -159,6 +183,15 @@ func routeCachesCfg(cfg *config.Config) map[string]config.CacheRule {
 func routesHaveLimits(routes []config.Route) bool {
 	for _, rt := range routes {
 		if rt.RateLimit != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func modelsHaveLimits(services []config.ModelBackend) bool {
+	for _, svc := range services {
+		if svc.RateLimit != nil {
 			return true
 		}
 	}
@@ -239,6 +272,17 @@ func (s *Server) Reload(ncfg *config.Config) error {
 		s.routeCaches.Store(buildRouteCaches(ncfg))
 	}
 
+	if !reflect.DeepEqual(old.ModelGateway, ncfg.ModelGateway) || !reflect.DeepEqual(old.Breaker, ncfg.Breaker) {
+		var ng *gateway.Gateway
+		if ncfg.ModelGateway.Enabled {
+			ng = gateway.New(ncfg, s.metrics)
+		}
+		prev := s.modelGateway.Swap(ng)
+		if prev != nil {
+			prev.CloseIdleConnections()
+		}
+	}
+
 	s.cfg.Store(ncfg)
 	if s.log != nil {
 		s.log.SetConfig(ncfg.Logging.Level, ncfg.Logging.JSON)
@@ -258,6 +302,13 @@ func (s *Server) registerMetrics() {
 	m.SetHelp("router_inflight", "In-flight requests")
 	m.SetHelp("router_breaker_state", "Circuit breaker state per backend (0 closed, 1 open, 2 half_open)")
 	m.SetHelp("router_breaker_trips_total", "Circuit breaker open events per backend")
+	m.SetHelp("router_model_requests_total", "Chess model gateway requests by backend and status class")
+	m.SetHelp("router_model_overload_total", "Chess model gateway overload rejections by backend")
+	m.SetHelp("router_model_in_flight", "Chess model gateway in-flight requests per backend")
+	m.SetHelp("router_model_queue_depth", "Chess model gateway queue depth per backend")
+	m.SetHelp("router_model_ewma_latency_seconds", "Chess model gateway EWMA latency per backend")
+	m.SetHelp("router_model_queue_wait_seconds", "Chess model gateway queue wait histogram")
+	m.SetHelp("router_model_inference_seconds", "Chess model gateway upstream inference histogram")
 }
 
 // Handler returns the root HTTP handler.
@@ -273,6 +324,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/completions", s.handleInference(inferEndpoint{path: "/completions", stream: true}))
 	mux.HandleFunc("/v1/embeddings", s.handleInference(inferEndpoint{path: "/embeddings"}))
 	mux.HandleFunc("/v1/models", s.handleModels)
+
+	// Fixed chess model gateway routes (ChessASR, Maia, Stockfish) + status.
+	mux.HandleFunc("/v1/audio/transcriptions", s.handleGatewayAudio)
+	mux.HandleFunc("/v1/audio/", s.handleGatewayNotFound)
+	mux.HandleFunc("/v1/chess/maia/move", s.handleGatewayMaia)
+	mux.HandleFunc("/v1/chess/stockfish/move", s.handleGatewayStockfish)
+	mux.HandleFunc("/v1/chess", s.handleGatewayNotFound)
+	mux.HandleFunc("/v1/chess/", s.handleGatewayNotFound)
+	mux.HandleFunc("/v1/status", s.handleGatewayStatus)
+	mux.HandleFunc("/v1/status/", s.handleGatewayNotFound)
 
 	mux.HandleFunc("/", s.handleNotFound)
 
@@ -373,6 +434,10 @@ func (s *Server) pollTicker() {
 			s.refreshBreakerGauges()
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			s.router.CheckHealth(ctx)
+			if g := s.currentGateway(); g != nil {
+				g.CheckHealth(ctx)
+				g.RefreshGauges()
+			}
 			cancel()
 		}
 	}
@@ -456,14 +521,26 @@ func (s *Server) logMiddleware(next http.Handler) http.Handler {
 		start := time.Now()
 		sw := &statusWriter{ResponseWriter: w, status: 200}
 		next.ServeHTTP(sw, r)
-		s.log.Info("request",
+		kv := []any{
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", sw.status,
 			"bytes", sw.bytes,
 			"duration_ms", float64(time.Since(start).Milliseconds()),
 			"request_id", sw.Header().Get("X-Request-Id"),
-		)
+		}
+		// Model gateway handlers attach timing metadata as headers. Log only
+		// the measured timings (never bodies, audio, transcripts, or FENs).
+		if q := sw.Header().Get("X-Stb-Queue-Wait-Ms"); q != "" {
+			kv = append(kv, "queue_wait_ms", atoiOrZero(q))
+		}
+		if inf := sw.Header().Get("X-Stb-Inference-Ms"); inf != "" {
+			kv = append(kv, "inference_ms", atoiOrZero(inf))
+		}
+		if model := sw.Header().Get("X-Stb-Model"); model != "" {
+			kv = append(kv, "model", model)
+		}
+		s.log.Info("request", kv...)
 	})
 }
 
@@ -502,10 +579,12 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		for _, p := range cfg.ExemptPaths {
-			if p == r.URL.Path {
-				next.ServeHTTP(w, r)
-				return
+		if !gatewayProtectedPath(r) {
+			for _, p := range cfg.ExemptPaths {
+				if p == r.URL.Path {
+					next.ServeHTTP(w, r)
+					return
+				}
 			}
 		}
 		token := r.Header.Get("Authorization")
@@ -522,8 +601,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			}
 		}
 		if !ok {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="router"`)
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			s.gatewayAuthError(w, r)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -550,7 +628,10 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"status":"draining"}`)
 		return
 	}
-	if s.cfgFor(r).Server.RequireHealthyBackend && !s.router.AnyHealthyBackend() {
+	cfg := s.cfgFor(r)
+	g := s.currentGateway()
+	gatewayHealthy := g != nil && cfg.ModelGateway.Enabled && g.AnyHealthy()
+	if cfg.Server.RequireHealthyBackend && !s.router.AnyHealthyBackend() && !gatewayHealthy {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		fmt.Fprint(w, `{"status":"no healthy backends"}`)
@@ -696,14 +777,14 @@ func (s *Server) applyRateLimit(w http.ResponseWriter, r *http.Request, model st
 
 	// Build dimension values.
 	var ip, tenant, modelV string
-	ip = clientIP(r)
+	ip = clientIP(r, cfg)
 	tenant = r.Header.Get("X-Tenant-ID")
 	modelV = model
+	keyHash := apiKeyHash(r)
 
-	// Global rule.
-	if cfg.RateLimit.Enabled {
-		kvs := make([]string, 0, len(keys))
-		for _, k := range keys {
+	buildKey := func(dimensions []string) []string {
+		kvs := make([]string, 0, len(dimensions))
+		for _, k := range dimensions {
 			switch k {
 			case "ip":
 				kvs = append(kvs, "ip:"+ip)
@@ -711,9 +792,16 @@ func (s *Server) applyRateLimit(w http.ResponseWriter, r *http.Request, model st
 				kvs = append(kvs, "tenant:"+tenant)
 			case "model":
 				kvs = append(kvs, "model:"+modelV)
+			case "key":
+				kvs = append(kvs, "key:"+keyHash)
 			}
 		}
-		if !check("global", kvs) {
+		return kvs
+	}
+
+	// Global rule.
+	if cfg.RateLimit.Enabled {
+		if !check("global", buildKey(keys)) {
 			return false
 		}
 	}
@@ -723,36 +811,76 @@ func (s *Server) applyRateLimit(w http.ResponseWriter, r *http.Request, model st
 		if len(rkeys) == 0 {
 			rkeys = keys
 		}
-		kvs := make([]string, 0, len(rkeys))
-		for _, k := range rkeys {
-			switch k {
-			case "ip":
-				kvs = append(kvs, "ip:"+ip)
-			case "tenant":
-				kvs = append(kvs, "tenant:"+tenant)
-			case "model":
-				kvs = append(kvs, "model:"+modelV)
-			}
-		}
-		if !check("route:"+rt.Cfg().Name, kvs) {
+		if !check("route:"+rt.Cfg().Name, buildKey(rkeys)) {
 			return false
 		}
 	}
 	return true
 }
 
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i >= 0 {
-			return strings.TrimSpace(xff[:i])
-		}
-		return strings.TrimSpace(xff)
+// apiKeyHash returns a short non-reversible fingerprint of the caller's API
+// key for rate-limit keying. The raw secret is never used as a map key.
+func apiKeyHash(r *http.Request) string {
+	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	if token == "" {
+		token = strings.TrimSpace(r.Header.Get("X-API-Key"))
 	}
+	if token == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:8])
+}
+
+func atoiOrZero(s string) int {
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func clientIP(r *http.Request, cfg *config.Config) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	if !isTrustedProxy(host, cfg.Server.TrustedProxies) {
+		return host
+	}
+	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+		if ip := net.ParseIP(cf); ip != nil {
+			return ip.String()
+		}
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		first := xff
+		if i := strings.IndexByte(xff, ','); i >= 0 {
+			first = xff[:i]
+		}
+		first = strings.TrimSpace(first)
+		if ip := net.ParseIP(first); ip != nil {
+			return ip.String()
+		}
 	}
 	return host
+}
+
+func isTrustedProxy(host string, trusted []string) bool {
+	ip := net.ParseIP(host)
+	if ip == nil || len(trusted) == 0 {
+		return false
+	}
+	for _, entry := range trusted {
+		if strings.Contains(entry, "/") {
+			if _, n, err := net.ParseCIDR(entry); err == nil && n.Contains(ip) {
+				return true
+			}
+		} else if tip := net.ParseIP(entry); tip != nil && tip.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // routeForModel returns the route for a model, or the catch-all.
