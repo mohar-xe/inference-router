@@ -2,7 +2,7 @@
 
 Status (2027-01-01): **loopback-only deployment is live on the STB.**
 - Router gateway running on `127.0.0.1:8082` with auth + model gateway
-  (built from this repo, version `stb-gateway-e522ee7`).
+  (built from this repo, version `stb-gateway-a077035`).
 - ChessASR `:8093`, Maia `:8092`, Stockfish `:8091` rebound to `127.0.0.1`
   (LAN access to ChessASR remains via nginx `:8080/voice-asr/`).
 - Dedicated public allowlist listener live on `127.0.0.1:8095`; smoke tests
